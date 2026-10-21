@@ -1,0 +1,61 @@
+# Production: three control-plane pods, three Postgres, backups to object
+# store, everything pulled from the project registry by tag.
+image:
+  tag: "latest"   # release workflow also pushes v-tags; pin per deploy
+webImage:
+  tag: "latest"
+
+secret:
+  # external-secrets renders this Secret from the org ClusterSecretStore;
+  # the chart only references it.
+  existingSecret: quikticket-secrets
+
+config:
+  env: production
+  publicUrl: https://quikticket.example.com
+  allowedOrigins: https://quikticket.example.com
+  storage:
+    driver: s3
+    s3:
+      bucket: quikticket-attachments-prod
+      region: eu-central-1
+
+api:
+  replicas: 3
+worker:
+  replicas: 2   # leader + hot standby (~11 s failover, RUNBOOK)
+web:
+  replicas: 2
+
+hpa:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 10
+
+ingress:
+  className: traefik
+  hosts:
+    - host: quikticket.example.com
+      paths: ["/"]
+  tls:
+    enabled: true
+    secretName: quikticket-tls
+    clusterIssuer: letsencrypt-prod
+
+postgres:
+  cnpg:
+    enabled: true
+    instances: 3
+    storageSize: 100Gi
+    imageCatalogName: postgresql-minimal-trixie
+    extensions:
+      - name: pgvector
+    postInitApplicationSQL:
+      - CREATE EXTENSION IF NOT EXISTS vector;
+    pooler: {enabled: true, size: 2, mode: transaction}
+    backup:
+      enabled: true
+      destinationPath: s3://quikticket-pg-backups/prod
+      endpoint: https://s3.eu-central-1.amazonaws.com
+      secretName: quikticket-pg-backup-creds
+      schedule: "15 2 * * *"

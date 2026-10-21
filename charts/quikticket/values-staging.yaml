@@ -1,0 +1,56 @@
+# Staging: same shape as prod, one size down. Real backups, real TLS,
+# independent secrets so a staging leak is not a prod leak.
+image:
+  tag: "latest"
+webImage:
+  tag: "latest"
+
+secret:
+  existingSecret: quikticket-secrets
+
+config:
+  env: staging
+  publicUrl: https://staging.quikticket.example.com
+  allowedOrigins: https://staging.quikticket.example.com
+  storage:
+    driver: s3
+    s3:
+      bucket: quikticket-attachments-staging
+      region: eu-central-1
+
+api:
+  replicas: 2
+worker:
+  replicas: 1
+web:
+  replicas: 1
+hpa:
+  enabled: false
+
+ingress:
+  className: traefik
+  hosts:
+    - host: staging.quikticket.example.com
+      paths: ["/"]
+  tls:
+    enabled: true
+    secretName: quikticket-staging-tls
+    clusterIssuer: letsencrypt-staging
+
+postgres:
+  cnpg:
+    enabled: true
+    instances: 2
+    storageSize: 20Gi
+    imageCatalogName: postgresql-minimal-trixie
+    extensions:
+      - name: pgvector
+    postInitApplicationSQL:
+      - CREATE EXTENSION IF NOT EXISTS vector;
+    pooler: {enabled: true, size: 1, mode: transaction}
+    backup:
+      enabled: true
+      destinationPath: s3://quikticket-pg-backups/staging
+      endpoint: https://s3.eu-central-1.amazonaws.com
+      secretName: quikticket-pg-backup-creds
+      schedule: "15 3 * * *"

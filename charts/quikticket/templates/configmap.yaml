@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "quikticket.fullname" . }}
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "config") | nindent 4 }}
+data:
+  QUIK_ENV: {{ .Values.config.env | quote }}
+  QUIK_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  QUIK_LOG_FORMAT: {{ .Values.config.logFormat | quote }}
+  QUIK_PUBLIC_URL: {{ .Values.config.publicUrl | quote }}
+  QUIK_ALLOWED_ORIGINS: {{ .Values.config.allowedOrigins | quote }}
+  QUIK_MCP_ENABLED: {{ .Values.config.mcp.enabled | quote }}
+  QUIK_MCP_REQUIRE_TOKEN: {{ .Values.config.mcp.requireToken | quote }}
+  QUIK_WEBHOOK_ALLOW_PRIVATE: {{ .Values.config.webhookAllowPrivate | quote }}
+  # Off until mail, an IdP, or an external channel is configured.
+  QUIK_PASSWORD_RESET: {{ .Values.config.passwordReset | default false | quote }}
+  QUIK_OIDC_ENABLED: {{ .Values.config.oidcEnabled | default false | quote }}
+  QUIK_MFA_ENABLED: {{ .Values.config.mfaEnabled | default false | quote }}
+  QUIK_AVATARS: {{ .Values.config.avatars | default false | quote }}
+  QUIK_NOTIFY_PUSH: {{ .Values.config.notifyPush | default false | quote }}
+  QUIK_NOTIFY_SMS: {{ .Values.config.notifySms | default false | quote }}
+  QUIK_AUDIT_RETENTION_DAYS: {{ .Values.config.auditRetentionDays | quote }}
+  QUIK_AUTH_MAX_SESSIONS: {{ .Values.config.authMaxSessions | quote }}
+  QUIK_DB_MAX_CONNS: {{ .Values.config.dbMaxConns | quote }}
+  QUIK_RATE_RPS: {{ .Values.config.rate.rps | quote }}
+  QUIK_RATE_BURST: {{ .Values.config.rate.burst | quote }}
+  QUIK_RATE_IP_RPS: {{ .Values.config.rate.ipRps | quote }}
+  QUIK_RATE_IP_BURST: {{ .Values.config.rate.ipBurst | quote }}
+  QUIK_STORAGE_DRIVER: {{ .Values.config.storage.driver | quote }}
+  QUIK_STORAGE_DIR: {{ .Values.config.storage.dir | quote }}
+  {{- if .Values.config.storage.s3.bucket }}
+  QUIK_S3_BUCKET: {{ .Values.config.storage.s3.bucket | quote }}
+  QUIK_S3_REGION: {{ .Values.config.storage.s3.region | quote }}
+  {{- if .Values.config.storage.s3.endpoint }}
+  QUIK_S3_ENDPOINT: {{ .Values.config.storage.s3.endpoint | quote }}
+  {{- end }}
+  {{- end }}
+  # Default false: the helm hook Job migrates. A demo that creates CNPG in
+  # the same release sets this true and turns the hook off.
+  QUIK_AUTO_MIGRATE: {{ .Values.config.autoMigrate | quote }}

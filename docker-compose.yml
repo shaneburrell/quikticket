@@ -1,0 +1,202 @@
+name: quikticket
+
+# Local development and test stack. Design mirrors the Kubernetes model so the same
+# images and config run in an ephemeral namespace unchanged: stateless services,
+# everything from env, migrations owned by the api service (a Job in k8s).
+
+x-common-env: &common-env
+  QUIK_ENV: ${QUIK_ENV:-dev}
+  QUIK_LOG_LEVEL: ${QUIK_LOG_LEVEL:-info}
+  QUIK_LOG_FORMAT: ${QUIK_LOG_FORMAT:-json}
+  QUIK_DATABASE_URL: postgres://quikticket:quikticket@db:5432/quikticket?sslmode=disable
+  QUIK_PUBLIC_URL: ${QUIK_PUBLIC_URL:-http://localhost:8090}
+  # Human-facing link target (invitation emails, notification emails, printed
+  # accept links). In compose the web UI lives on its own origin, so mail links
+  # must NOT inherit QUIK_PUBLIC_URL (the API origin serves no HTML pages).
+  # Single-origin deployments (k8s ingress) leave this unset and inherit
+  # QUIK_PUBLIC_URL, which is the site URL there.
+  QUIK_NOTIFY_BASE_URL: ${QUIK_NOTIFY_BASE_URL:-http://localhost:3000}
+  QUIK_SESSION_SECRET: ${QUIK_SESSION_SECRET:-dev-only-insecure-session-secret-change-me}
+  QUIK_TRUSTED_PROXIES: ${QUIK_TRUSTED_PROXIES:-172.16.0.0/12}
+  QUIK_ALLOWED_ORIGINS: ${QUIK_ALLOWED_ORIGINS:-http://localhost:3000}
+  QUIK_MCP_ENABLED: "true"
+  QUIK_MCP_REQUIRE_TOKEN: ${QUIK_MCP_REQUIRE_TOKEN:-false}
+  QUIK_WORKER_ENABLED: "true"
+  # Both api and worker run the notification consumer (QUIK_WORKER_ENABLED) and
+  # race for deliveries with SKIP LOCKED, so BOTH must see the same SMTP config:
+  # a claim by the un-configured process marks deliveries 'skipped' for good.
+  QUIK_SMTP_HOST: "${QUIK_SMTP_HOST:-mailpit}"
+  QUIK_SMTP_PORT: "${QUIK_SMTP_PORT:-1025}"
+  QUIK_SMTP_FROM: "${QUIK_SMTP_FROM:-quikticket@demo.local}"
+  # Local stack only: outbound webhooks may target localhost sinks. Production
+  # leaves this false so the SSRF guard blocks private/link-local targets.
+  QUIK_WEBHOOK_ALLOW_PRIVATE: "${QUIK_WEBHOOK_ALLOW_PRIVATE:-true}"
+  QUIK_PASSWORD_RESET: "${QUIK_PASSWORD_RESET:-false}"
+  QUIK_OIDC_ENABLED: "${QUIK_OIDC_ENABLED:-false}"
+  QUIK_MFA_ENABLED: "${QUIK_MFA_ENABLED:-false}"
+  QUIK_AVATARS: "${QUIK_AVATARS:-false}"
+  QUIK_NOTIFY_PUSH: "${QUIK_NOTIFY_PUSH:-false}"
+  QUIK_NOTIFY_SMS: "${QUIK_NOTIFY_SMS:-false}"
+  # Token-bucket budgets (defaults match internal/config; .env.example).
+  # scripts/loadtest.sh raises these for the k6 phase, since hundreds of VUs
+  # share one source IP and would otherwise just measure the limiter.
+  QUIK_RATE_RPS: "${QUIK_RATE_RPS:-25}"
+  QUIK_RATE_BURST: "${QUIK_RATE_BURST:-100}"
+  QUIK_RATE_IP_RPS: "${QUIK_RATE_IP_RPS:-60}"
+  QUIK_RATE_IP_BURST: "${QUIK_RATE_IP_BURST:-250}"
+  # pgx pool ceiling (default 20). scripts/loadtest.sh raises it for the load
+  # window; stay well under Postgres max_connections across api + worker.
+  QUIK_DB_MAX_CONNS: "${QUIK_DB_MAX_CONNS:-20}"
+
+services:
+  db:
+    image: pgvector/pgvector:pg18
+    shm_size: 128mb
+    # Aggressive server-side TCP keepalives: worker leadership is a session-scoped
+    # advisory lock, and a SIGKILLed worker can leave its backend looking alive
+    # (no FIN arrives). Default keepalives are 2 h; these make Postgres notice a
+    # dead peer in ~11 s so worker failover is bounded. Same GUCs belong on the
+    # K8s Postgres (CloudNativePG) — see docs/RUNBOOK.md.
+    command:
+      - postgres
+      - -c
+      - tcp_keepalives_idle=5
+      - -c
+      - tcp_keepalives_interval=2
+      - -c
+      - tcp_keepalives_count=3
+    environment:
+      POSTGRES_DB: quikticket
+      POSTGRES_USER: quikticket
+      POSTGRES_PASSWORD: quikticket
+    ports:
+      - "${QUIK_DB_PORT:-5433}:5432"
+    volumes:
+      # Postgres 18 images expect the mount one level up so pg_upgrade --link works.
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U quikticket -d quikticket"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+        COMMIT: ${COMMIT:-local}
+        BUILD_DATE: ${BUILD_DATE:-unknown}
+    image: quikticket/api:local
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: *common-env
+      QUIK_HTTP_ADDR: ":8080"
+      QUIK_AUTO_MIGRATE: "true"
+      QUIK_STORAGE_DRIVER: local
+      QUIK_STORAGE_DIR: /var/lib/quikticket/attachments
+      QUIK_BOOTSTRAP_ADMIN_EMAIL: ${QUIK_BOOTSTRAP_ADMIN_EMAIL:-admin@demo.local}
+      QUIK_BOOTSTRAP_ADMIN_PASSWORD: ${QUIK_BOOTSTRAP_ADMIN_PASSWORD:-ChangeMe!23}
+      QUIK_LLM_BASE_URL: ${QUIK_LLM_BASE_URL:-}
+      QUIK_LLM_API_KEY: ${QUIK_LLM_API_KEY:-}
+    command: ["serve", "--seed"]
+    ports:
+      - "${QUIK_API_PORT:-8090}:8080"
+    volumes:
+      - attachments:/var/lib/quikticket/attachments
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/quikticket", "probe"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  # Background jobs split out so Kubernetes can scale api and worker independently.
+  # The worker elects a leadership with a Postgres advisory lock, so replicas are safe.
+  worker:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+        COMMIT: ${COMMIT:-local}
+        BUILD_DATE: ${BUILD_DATE:-unknown}
+    image: quikticket/api:local
+    depends_on:
+      db:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    environment:
+      <<: *common-env
+      QUIK_AUTO_MIGRATE: "false"
+      QUIK_STORAGE_DRIVER: local
+      QUIK_STORAGE_DIR: /var/lib/quikticket/attachments
+      # Outbound notification mail lands in the bundled catcher (UI on 8025)
+      # so the compose demo shows real email. Inbound e-mail (QUIK_EMAILIN_*)
+      # is left OFF here: mailpit speaks SMTP/POP3 but not IMAP, and the
+      # gateway deliberately speaks IMAP — point it at a real mailbox in a
+      # deployment (see .env.example), it is proven end-to-end against a live
+      # in-process IMAP server in internal/emailin/poll_imap_db_test.go.
+      # (QUIK_SMTP_* now arrives via *common-env — both api and worker run the
+      # notification consumer, so both need the same mailer config.)
+    command: ["worker"]
+    volumes:
+      - attachments:/var/lib/quikticket/attachments
+    restart: unless-stopped
+
+  # Local mail catcher: worker SMTP lands here; every notification email is
+  # then readable in the HTTP UI (http://localhost:8025) instead of vanishing.
+  # SMTP 1025 stays container-network-only; only the UI is published.
+  mailpit:
+    image: axllent/mailpit:v1.31.5
+    ports:
+      - "${QUIK_MAILPIT_UI_PORT:-8025}:8025"
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./web
+      args:
+        # Kit 3 treats https as "self"; allow the plain origin for local HTTP.
+        PUBLIC_WEB_TRUSTED_ORIGINS: ${QUIK_WEB_ORIGIN:-http://localhost:3000}
+    image: quikticket/web:local
+    depends_on:
+      api:
+        condition: service_started
+    environment:
+      QUIK_API_URL: http://api:8080
+      PORT: "3000"
+      # Where a browser (not SSR) reaches the API — the notification SSE stream.
+      # Runtime env so $env/dynamic/public picks it up without a rebuild.
+      PUBLIC_API_URL: ${QUIK_PUBLIC_URL:-http://localhost:8090}
+      QUIK_PASSWORD_RESET: "${QUIK_PASSWORD_RESET:-false}"
+      QUIK_OIDC_ENABLED: "${QUIK_OIDC_ENABLED:-false}"
+      QUIK_MFA_ENABLED: "${QUIK_MFA_ENABLED:-false}"
+      QUIK_AVATARS: "${QUIK_AVATARS:-false}"
+      QUIK_NOTIFY_PUSH: "${QUIK_NOTIFY_PUSH:-false}"
+      QUIK_NOTIFY_SMS: "${QUIK_NOTIFY_SMS:-false}"
+    ports:
+      - "${QUIK_WEB_PORT:-3000}:3000"
+    restart: unless-stopped
+
+  # Browser SQL console for local debugging only. Never expose in staging/prod.
+  dbui:
+    image: adminer:5
+    profiles: ["tools"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ADMINER_DEFAULT_SERVER: db
+      ADMINER_DESIGN: pepa-linha
+    ports:
+      - "${QUIK_DBUI_PORT:-8081}:8080"
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  attachments:

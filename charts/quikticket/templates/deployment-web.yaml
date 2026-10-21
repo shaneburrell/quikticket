@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "quikticket.fullname" . }}-web
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "web") | nindent 4 }}
+spec:
+  replicas: {{ .Values.web.replicas }}
+  selector:
+    matchLabels:
+      {{- include "quikticket.selectorLabels" (dict "root" $ "component" "web") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "quikticket.componentLabels" (dict "root" $ "component" "web") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "quikticket.serviceAccountName" . }}
+      {{- include "quikticket.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        {{- toYaml .Values.webPodSecurityContext | nindent 8 }}
+      containers:
+        - name: web
+          image: {{ include "quikticket.webImage" . }}
+          imagePullPolicy: {{ .Values.webImage.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            # SSR hops (server-side apiGet) stay inside the cluster…
+            - name: QUIK_API_URL
+              value: http://{{ include "quikticket.fullname" . }}-api:{{ .Values.service.apiPort }}
+            # …while the browser (SSE stream, public links) uses the public URL.
+            - name: PUBLIC_API_URL
+              value: {{ .Values.config.publicUrl | quote }}
+            # The web process mirrors the API's session cookie. Match Secure to
+            # the public scheme so an https demo does not depend on an unset env.
+            - name: QUIK_COOKIE_SECURE
+              value: {{ hasPrefix "https://" .Values.config.publicUrl | quote }}
+            - name: QUIK_PASSWORD_RESET
+              valueFrom: {configMapKeyRef: {name: {{ include "quikticket.fullname" . }}, key: QUIK_PASSWORD_RESET}}
+            - name: QUIK_OIDC_ENABLED
+              valueFrom: {configMapKeyRef: {name: {{ include "quikticket.fullname" . }}, key: QUIK_OIDC_ENABLED}}
+            - name: QUIK_MFA_ENABLED
+              valueFrom: {configMapKeyRef: {name: {{ include "quikticket.fullname" . }}, key: QUIK_MFA_ENABLED}}
+            - name: QUIK_AVATARS
+              valueFrom: {configMapKeyRef: {name: {{ include "quikticket.fullname" . }}, key: QUIK_AVATARS}}
+            - name: QUIK_NOTIFY_PUSH
+              valueFrom: {configMapKeyRef: {name: {{ include "quikticket.fullname" . }}, key: QUIK_NOTIFY_PUSH}}
+            - name: QUIK_NOTIFY_SMS
+              valueFrom: {configMapKeyRef: {name: {{ include "quikticket.fullname" . }}, key: QUIK_NOTIFY_SMS}}
+            - name: PORT
+              value: {{ .Values.service.webPort | quote }}
+            - name: HOSTNAME
+              value: "0.0.0.0"
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.webPort }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+          readinessProbe:
+            httpGet: {path: /, port: http}
+            periodSeconds: 3
+            failureThreshold: 20
+          livenessProbe:
+            httpGet: {path: /, port: http}
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.web.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}

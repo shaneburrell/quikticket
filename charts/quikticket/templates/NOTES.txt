@@ -1,0 +1,12 @@
+quikticket released as {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
+
+{{- if .Values.ingress.enabled }}
+URL:   https://{{ (index .Values.ingress.hosts 0).host }}
+{{- end }}
+Health: kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "quikticket.fullname" . }}-api 8090:{{ .Values.service.apiPort }} && curl localhost:8090/readyz
+
+Watch: kubectl -n {{ .Release.Namespace }} rollout status deploy -l app.kubernetes.io/part-of=quikticket
+{{- if not .Values.migrations.enabled }}
+
+WARNING: migrations are disabled. The schema must already match the image.
+{{- end }}

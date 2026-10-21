@@ -1,0 +1,37 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: quikticket-staging
+  namespace: argocd
+spec:
+  project: quikticket
+  source:
+    repoURL: https://github.com/shaneburrell/quikticket.git
+    targetRevision: main
+    path: charts/quikticket
+    helm:
+      valueFiles: [values-staging.yaml]
+  destination: {server: https://kubernetes.default.svc, namespace: qt-staging}
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions: [CreateNamespace=true]
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: quikticket-prod
+  namespace: argocd
+spec:
+  project: quikticket
+  source:
+    repoURL: https://github.com/shaneburrell/quikticket.git
+    # Prod pins to release tags; bump this ref via PR — that PR is the review.
+    targetRevision: v1.1.0
+    path: charts/quikticket
+    helm:
+      valueFiles: [values-prod.yaml]
+  destination: {server: https://kubernetes.default.svc, namespace: qt-prod}
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions: [CreateNamespace=true]

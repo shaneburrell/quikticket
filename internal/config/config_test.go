@@ -1,0 +1,181 @@
+package config
+
+import (
+	"testing"
+)
+
+func setenv(t *testing.T, kv map[string]string) {
+	t.Helper()
+	t.Setenv("QUIK_DATABASE_URL", "postgres://u:p@localhost:5432/qt")
+	for k, v := range kv {
+		t.Setenv(k, v)
+	}
+}
+
+func TestLoadDefaults(t *testing.T) {
+	setenv(t, nil)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Env != "dev" {
+		t.Errorf("Env = %q, want dev", cfg.Env)
+	}
+	if cfg.HTTPAddr != ":8080" {
+		t.Errorf("HTTPAddr = %q, want :8080", cfg.HTTPAddr)
+	}
+	if cfg.DBMaxConns != 20 {
+		t.Errorf("DBMaxConns = %d, want 20", cfg.DBMaxConns)
+	}
+	if !cfg.Worker.Enabled || cfg.Worker.Interval <= 0 {
+		t.Errorf("worker should be enabled with an interval: %+v", cfg.Worker)
+	}
+	if cfg.Bootstrap.TenantSlug != "demo" {
+		t.Errorf("tenant slug = %q, want demo", cfg.Bootstrap.TenantSlug)
+	}
+	if cfg.MCP.RequireToken {
+		t.Error("MCP token requirement should default off for local dev")
+	}
+	if cfg.Security.CookieSecure {
+		t.Error("CookieSecure should stay off for the default http public URL")
+	}
+	if cfg.Flags.PasswordReset || cfg.Flags.OIDC || cfg.Flags.MFA || cfg.Flags.Avatars || cfg.Flags.NotifyPush || cfg.Flags.NotifySMS {
+		t.Errorf("operator flags default off, got %+v", cfg.Flags)
+	}
+	if cfg.MCP.MaxReqSizeBytes <= 0 {
+		t.Error("MCP max request size must be positive")
+	}
+}
+
+func TestLoadRequiresDatabase(t *testing.T) {
+	t.Setenv("QUIK_DATABASE_URL", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected an error when QUIK_DATABASE_URL is unset")
+	}
+}
+
+func TestLoadProductionGuards(t *testing.T) {
+	t.Run("rejects dev session secret", func(t *testing.T) {
+		setenv(t, map[string]string{"QUIK_ENV": "prod", "QUIK_PUBLIC_URL": "https://qt.example.com"})
+		if _, err := Load(); err == nil {
+			t.Fatal("expected error: prod must set QUIK_SESSION_SECRET")
+		}
+	})
+
+	t.Run("rejects http public url", func(t *testing.T) {
+		setenv(t, map[string]string{
+			"QUIK_ENV":            "prod",
+			"QUIK_SESSION_SECRET": "a-real-secret-value-here",
+			"QUIK_PUBLIC_URL":     "http://qt.example.com",
+		})
+		if _, err := Load(); err == nil {
+			t.Fatal("expected error: prod must use https")
+		}
+	})
+
+	t.Run("accepts a hardened prod config", func(t *testing.T) {
+		setenv(t, map[string]string{
+			"QUIK_ENV":            "prod",
+			"QUIK_SESSION_SECRET": "a-real-secret-value-here",
+			"QUIK_PUBLIC_URL":     "https://qt.example.com",
+			"QUIK_COOKIE_SECURE":  "true",
+		})
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if !cfg.Security.CookieSecure {
+			t.Error("CookieSecure should be true")
+		}
+	})
+
+	t.Run("https public url secures cookies when the flag is unset", func(t *testing.T) {
+		setenv(t, map[string]string{
+			"QUIK_PUBLIC_URL": "https://qt.example.com",
+		})
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if !cfg.Security.CookieSecure {
+			t.Error("CookieSecure should follow an https public URL")
+		}
+	})
+
+	t.Run("explicit false stays insecure on https", func(t *testing.T) {
+		setenv(t, map[string]string{
+			"QUIK_PUBLIC_URL":    "https://qt.example.com",
+			"QUIK_COOKIE_SECURE": "false",
+		})
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Security.CookieSecure {
+			t.Error("QUIK_COOKIE_SECURE=false should opt out")
+		}
+	})
+}
+
+func TestLoadParsesListsAndDurations(t *testing.T) {
+	setenv(t, map[string]string{
+		"QUIK_TRUSTED_PROXIES": "10.0.0.0/8, 172.16.0.0/12",
+		"QUIK_ALLOWED_ORIGINS": "https://app.example.com,https://admin.example.com",
+		"QUIK_WORKER_INTERVAL": "5s",
+		"QUIK_WORKER_ENABLED":  "false",
+		"QUIK_DB_MAX_CONNS":    "7",
+	})
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Security.TrustedProxies) != 2 {
+		t.Errorf("TrustedProxies = %v, want 2 entries", cfg.Security.TrustedProxies)
+	}
+	if len(cfg.Security.AllowedOrigins) != 2 {
+		t.Errorf("AllowedOrigins = %v, want 2 entries", cfg.Security.AllowedOrigins)
+	}
+	if cfg.Worker.Enabled {
+		t.Error("worker should be disabled")
+	}
+	if cfg.Worker.Interval.Seconds() != 5 {
+		t.Errorf("worker interval = %s, want 5s", cfg.Worker.Interval)
+	}
+	if cfg.DBMaxConns != 7 {
+		t.Errorf("DBMaxConns = %d, want 7", cfg.DBMaxConns)
+	}
+}
+
+func TestLoadRejectsBadValues(t *testing.T) {
+	setenv(t, map[string]string{"QUIK_DB_MAX_CONNS": "many"})
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for non-integer QUIK_DB_MAX_CONNS")
+	}
+
+	setenv(t, map[string]string{"QUIK_WORKER_INTERVAL": "soon"})
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error for unparseable QUIK_WORKER_INTERVAL")
+	}
+}
+
+func TestLLMEnabledOnlyWhenConfigured(t *testing.T) {
+	setenv(t, nil)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLM.Enabled {
+		t.Fatal("LLM must be disabled without base url + key")
+	}
+
+	setenv(t, map[string]string{"QUIK_LLM_BASE_URL": "https://llm.internal/v1", "QUIK_LLM_API_KEY": "k"})
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.LLM.Enabled {
+		t.Fatal("LLM should be enabled when base url and key are set")
+	}
+}

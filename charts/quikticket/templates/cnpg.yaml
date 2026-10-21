@@ -1,0 +1,133 @@
+{{- if .Values.postgres.cnpg.enabled }}
+{{- /* CloudNativePG must already exist in the cluster (operator installed
+  cluster-wide — see docs/DEPLOY_K8S.md). This template owns the namespace
+  objects: one cluster, one pooled service, scheduled backups. */}}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ .Values.postgres.cnpg.name }}
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "postgres") | nindent 4 }}
+spec:
+  instances: {{ .Values.postgres.cnpg.instances }}
+  {{- with .Values.postgres.cnpg.inheritedLabels }}
+  # kube-image-keeper rewrites the bootstrap init image to its mirror. CNPG
+  # then treats that as a rollout forever ("old bootstrap container image").
+  # The ignore label must be on the pods, which inheritedMetadata copies.
+  inheritedMetadata:
+    labels:
+      {{- toYaml . | nindent 6 }}
+  {{- end }}
+  # Bootstrap seeding runs as a superuser: compose's DB role is a real
+  # superuser (so FORCE'd RLS doesn't apply to it), and seeding must match
+  # that here or its direct writes trip every table policy. The app itself
+  # keeps connecting as the RLS-bound owner.
+  enableSuperuserAccess: {{ .Values.postgres.cnpg.superuserAccess }}
+  {{- if .Values.postgres.cnpg.imageCatalogName }}
+  imageCatalogRef:
+    apiGroup: postgresql.cnpg.io
+    kind: ClusterImageCatalog
+    name: {{ .Values.postgres.cnpg.imageCatalogName }}
+    major: {{ .Values.postgres.cnpg.major }}
+  {{- else }}
+  imageName: {{ .Values.postgres.cnpg.imageName }}
+  {{- end }}
+  bootstrap:
+    initdb:
+      database: quikticket
+      owner: quikticket
+      encoding: UTF8
+      {{- with .Values.postgres.cnpg.bootstrapSecret }}
+      secret:
+        name: {{ . }}
+      {{- end }}
+      {{- /* postInitApplicationSQL runs as superuser against the application
+        database once, at initdb. This is where CREATE EXTENSION belongs:
+        mounted extensions like pgvector are not "trusted", so the app role
+        cannot create them — and CNPG 1.30's spec.managed.roles did not
+        reconcile on this cluster (silently), so role creation lives here. */}}
+      {{- if or .Values.postgres.cnpg.postInitApplicationSQL .Values.postgres.cnpg.appRole.create }}
+      postInitApplicationSQL:
+        {{- range .Values.postgres.cnpg.postInitApplicationSQL }}
+        - {{ . | quote }}
+        {{- end }}
+        {{- if .Values.postgres.cnpg.appRole.create }}
+        # The RLS migration expects quikticket_app to exist (its own CREATE
+        # ROLE is IF-NOT-EXISTS guarded); the initdb owner has no CREATEROLE,
+        # so the superuser pass at initdb creates it. NOLOGIN: in Kubernetes
+        # nothing connects as this role (the app connects as the owner) — it
+        # exists as the RLS/grants subject, so the placeholder password is
+        # inert. SET ROLE still works for the RLS drill.
+        - {{ printf "CREATE ROLE %s WITH NOLOGIN PASSWORD '%s' NOSUPERUSER NOCREATEROLE NOCREATEDB;" .Values.postgres.cnpg.appRole.name .Values.postgres.cnpg.appRole.password | quote }}
+        {{- end }}
+      {{- end }}
+  storage:
+    size: {{ .Values.postgres.cnpg.storageSize }}
+    {{- with .Values.postgres.cnpg.storageClass }}
+    storageClass: {{ . }}
+    {{- end }}
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {cpu: "2", memory: 2Gi}
+  # Dead-peer detection for session-scoped worker leadership (RUNBOOK: Worker
+  # failover). With stock 2 h keepalives a SIGKILLed worker's ghost backend can
+  # strand the queue; these bound failover to ~11 s. (CNPG ≥1.30 puts GUCs
+  # under spec.postgresql.parameters; the old spec.params field is gone.)
+  postgresql:
+    parameters:
+      tcp_keepalives_idle: "5"
+      tcp_keepalives_interval: "2"
+      tcp_keepalives_count: "3"
+    {{- with .Values.postgres.cnpg.extensions }}
+    extensions:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+  {{- if .Values.postgres.cnpg.backup.enabled }}
+  backup:
+    barmanObjectStore:
+      destinationPath: {{ required "postgres.cnpg.backup.destinationPath" .Values.postgres.cnpg.backup.destinationPath | quote }}
+      {{- with .Values.postgres.cnpg.backup.endpoint }}
+      endpointURL: {{ . | quote }}
+      {{- end }}
+      s3Credentials:
+        accessKeyId:
+          secretKeyRef:
+            name: {{ required "postgres.cnpg.backup.secretName" .Values.postgres.cnpg.backup.secretName }}
+            key: access_key_id
+        secretAccessKey:
+          secretKeyRef:
+            name: {{ required "postgres.cnpg.backup.secretName" .Values.postgres.cnpg.backup.secretName }}
+            key: secret_access_key
+    retentionPolicy: "30d"
+  {{- end }}
+  monitoring:
+    enablePodMonitor: false
+---
+{{- if .Values.postgres.cnpg.pooler.enabled }}
+apiVersion: postgresql.cnpg.io/v1
+kind: Pooler
+metadata:
+  name: {{ .Values.postgres.cnpg.name }}-pool
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "postgres") | nindent 4 }}
+spec:
+  cluster: {name: {{ .Values.postgres.cnpg.name }}}
+  instances: {{ .Values.postgres.cnpg.pooler.size }}
+  type: rw
+  pgbouncer:
+    poolMode: {{ .Values.postgres.cnpg.pooler.mode }}
+{{- end }}
+{{- if .Values.postgres.cnpg.backup.enabled }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: {{ .Values.postgres.cnpg.name }}-daily
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "postgres") | nindent 4 }}
+spec:
+  schedule: {{ .Values.postgres.cnpg.backup.schedule | quote }}
+  backupOwner: {{ .Values.postgres.cnpg.name }}
+  method: barmanObjectStore
+{{- end }}
+{{- end }}

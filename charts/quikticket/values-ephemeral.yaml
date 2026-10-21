@@ -1,0 +1,53 @@
+# Ephemeral (per-PR): one namespace, one everything, self-destructs via TTL.
+# scripts/ephemeral.sh stamps the namespace annotation and injects the
+# generated secrets; nothing here is secret-safe on purpose.
+config:
+  env: development
+  logLevel: debug
+  webhookAllowPrivate: true   # allow in-cluster webhooks during PR tests
+  storage:
+    driver: local   # single-node only; ephemeral data dies with the pod
+
+api:
+  replicas: 1
+worker:
+  replicas: 1
+web:
+  replicas: 1
+pdb:
+  enabled: false
+hpa:
+  enabled: false
+
+ingress:
+  # Wildcard DNS: qt-pr-<n>.ephemeral.quikticket.example.com → the cluster.
+  # Subdomain-per-PR instead of path routing: the app is not path-prefix-aware
+  # (cookies, absolute links, SSE URLs), so path routing would half-work.
+  className: traefik
+  hosts:
+    - host: qt-pr.EPHEMERAL.ephemeral.quikticket.example.com
+      paths: ["/"]
+  tls:
+    enabled: false   # local kind validation runs plain HTTP
+
+postgres:
+  cnpg:
+    enabled: true
+    instances: 1
+    storageSize: 5Gi
+    superuserAccess: true   # scripts seed via the CNPG superuser (RLS FORCEd)
+    # migrations require CREATE EXTENSION vector → mount pgvector via the
+    # official CNPG extension catalog (k8s ≥1.35 ImageVolume).
+    imageCatalogName: postgresql-minimal-trixie
+    extensions:
+      - name: pgvector
+    postInitApplicationSQL:
+      - CREATE EXTENSION IF NOT EXISTS vector;
+    pooler:
+      enabled: false   # one app, one pool (pgx); a pooler would just add hops
+    backup:
+      enabled: false
+
+ephemeral:
+  ttl:
+    enabled: true

@@ -1,0 +1,44 @@
+---
+# app-of-apps — the single root of GitOps for quikticket.
+# Apply once per cluster: kubectl apply -f deploy/argocd/
+# From then on, changes to the environment Applications below are synced by
+# ArgoCD itself; CI only re-applies this directory (idempotent).
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: quikticket
+  namespace: argocd
+spec:
+  sourceRepos:
+    - https://github.com/shaneburrell/quikticket.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: qt-prod
+    - server: https://kubernetes.default.svc
+      namespace: qt-staging
+    - server: https://kubernetes.default.svc
+      namespace: qt-pr-*
+  clusterResourceWhitelist:
+    # The chart's NetworkPolicies/PDB/HPA are namespaced; the only cluster
+    # scoped objects it renders are the ephemeral TTL deleter bindings.
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRole
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRoleBinding
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: quikticket-root
+  namespace: argocd
+spec:
+  project: quikticket
+  source:
+    repoURL: https://github.com/shaneburrell/quikticket.git
+    targetRevision: main
+    path: deploy/argocd/apps
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}

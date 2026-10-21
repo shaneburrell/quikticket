@@ -1,0 +1,52 @@
+{{- if .Values.migrations.enabled }}
+{{- /* Migrations are gated: a helm hook Job runs them before the new pods
+  start, so two replicas never race the schema. goose up; the chart never
+  runs migrate down outside a deliberate rollback. */}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "quikticket.fullname" . }}-migrate
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "migrate") | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        {{- include "quikticket.componentLabels" (dict "root" $ "component" "migrate") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "quikticket.serviceAccountName" . }}
+      {{- include "quikticket.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "quikticket.apiImage" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["migrate"]
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            - name: QUIK_DATABASE_URL
+              valueFrom: {secretKeyRef: {name: {{ include "quikticket.secretName" . }}, key: QUIK_DATABASE_URL}}
+            - name: QUIK_SESSION_SECRET
+              valueFrom: {secretKeyRef: {name: {{ include "quikticket.secretName" . }}, key: QUIK_SESSION_SECRET}}
+            - name: QUIK_ENV
+              valueFrom: {configMapKeyRef: {name: {{ include "quikticket.fullname" . }}, key: QUIK_ENV}}
+            - name: QUIK_LOG_LEVEL
+              value: info
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

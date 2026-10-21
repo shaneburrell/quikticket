@@ -1,0 +1,83 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "quikticket.fullname" . }}-api
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "api") | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "quikticket.selectorLabels" (dict "root" $ "component" "api") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.apiPort }}
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "quikticket.fullname" . }}-web
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "web") | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "quikticket.selectorLabels" (dict "root" $ "component" "web") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.webPort }}
+      targetPort: http
+{{- if .Values.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "quikticket.fullname" . }}
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "ingress") | nindent 4 }}
+  {{- if or .Values.ingress.annotations .Values.ingress.tls.clusterIssuer }}
+  annotations:
+    {{- with .Values.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- with .Values.ingress.tls.clusterIssuer }}
+    # cert-manager ingress-shim issues + renews the tls.secretName below.
+    # The ClusterIssuer object itself is cluster ops, not chart scope.
+    cert-manager.io/cluster-issuer: {{ . | quote }}
+    {{- end }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  {{- if .Values.ingress.tls.enabled }}
+  tls:
+    - hosts:
+        {{- range .Values.ingress.hosts }}
+        - {{ .host | quote }}
+        {{- end }}
+      secretName: {{ .Values.ingress.tls.secretName }}
+  {{- end }}
+  rules:
+    {{- range .Values.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          # /api and /mcp go to the Go binary; everything else is the Svelte app.
+          - path: /api
+            pathType: Prefix
+            backend: {service: {name: {{ include "quikticket.fullname" $ }}-api, port: {name: http}}}
+          - path: /mcp
+            pathType: Prefix
+            backend: {service: {name: {{ include "quikticket.fullname" $ }}-api, port: {name: http}}}
+          - path: /healthz
+            pathType: Exact
+            backend: {service: {name: {{ include "quikticket.fullname" $ }}-api, port: {name: http}}}
+          - path: /readyz
+            pathType: Exact
+            backend: {service: {name: {{ include "quikticket.fullname" $ }}-api, port: {name: http}}}
+          {{- range .paths }}
+          - path: {{ . }}
+            pathType: Prefix
+            backend: {service: {name: {{ include "quikticket.fullname" $ }}-web, port: {name: http}}}
+          {{- end }}
+    {{- end }}
+{{- end }}

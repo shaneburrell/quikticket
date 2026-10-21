@@ -1,0 +1,136 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /* Default-deny everything quikticket owns, then re-open exactly the
+  edges it needs. Scoped to our own pods (part-of label) on purpose: an
+  unscoped default-deny also cages co-located system peers — the first kind
+  run found this the hard way when the CNPG initdb pod could not reach the
+  API server. Third-party pods in the namespace (operator-managed Postgres)
+  keep the cluster's own policy behavior. */}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "quikticket.fullname" . }}-default-deny
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "network") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: quikticket
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "quikticket.fullname" . }}-dns
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "network") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: quikticket
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "quikticket.fullname" . }}-api-ingress
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "network") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "quikticket.selectorLabels" (dict "root" $ "component" "api") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    # Public edge: the ingress controller reaches api/web from its own
+    # namespace; we allow any source on the one service port (TLS terminates
+    # upstream) rather than hard-coding an ingress-controller namespace.
+    - ports: [{protocol: TCP, port: {{ .Values.service.apiPort }}}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "quikticket.fullname" . }}-web-ingress
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "network") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "quikticket.selectorLabels" (dict "root" $ "component" "web") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{protocol: TCP, port: {{ .Values.service.webPort }}}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "quikticket.fullname" . }}-web-egress
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "network") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "quikticket.selectorLabels" (dict "root" $ "component" "web") | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    # SSR server-side calls to the api, same namespace.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "quikticket.selectorLabels" (dict "root" $ "component" "api") | nindent 14 }}
+      ports: [{protocol: TCP, port: {{ .Values.service.apiPort }}}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "quikticket.fullname" . }}-backend-egress
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "network") | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app.kubernetes.io/component, operator: In, values: [api, worker, migrate, seed]}
+  policyTypes: [Egress]
+  egress:
+    # Postgres: CNPG pods in this namespace (operator labels them cnpg.io/cluster).
+    - to:
+        - podSelector:
+            matchExpressions:
+              - {key: cnpg.io/cluster, operator: Exists}
+      ports: [{protocol: TCP, port: 5432}]
+    # Outbound webhooks + (optionally) S3 attachments over TLS. The SSRF guard
+    # in internal/webhook is the app-side counterpart of this line.
+    - ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: TCP, port: 80}
+{{- if .Values.ephemeral.ttl.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "quikticket.fullname" . }}-ttl-egress
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "network") | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app.kubernetes.io/component, operator: In, values: [ttl]}
+  policyTypes: [Egress]
+  egress:
+    # The TTL job only talks to the API server (node endpoint). Clusters vary
+    # in API address space, so this stays port-scoped rather than peer-scoped.
+    - ports:
+        - {protocol: TCP, port: 6443}
+        - {protocol: TCP, port: 443}
+{{- end }}
+{{- end }}

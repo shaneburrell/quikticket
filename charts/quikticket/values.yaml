@@ -1,0 +1,220 @@
+# Default values for the quikticket chart.
+#
+# One chart serves prod, staging and ephemeral (per-PR) namespaces; the
+# environment files under charts/quikticket/values-*.yaml override only what
+# actually differs. Everything the app reads comes from env (see
+# internal/config) — the chart just materializes ConfigMaps/Secrets from it.
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  # Registry path of the api+worker image (same binary, different subcommand).
+  repository: ghcr.io/shaneburrell/quikticket/api
+  tag: ""            # defaults to .Chart.AppVersion
+  pullPolicy: IfNotPresent
+webImage:
+  repository: ghcr.io/shaneburrell/quikticket/web
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Names of pull secrets for a private registry. Empty leaves image pulls on
+# the cluster default. Each entry is a Secret name (kubernetes.io/dockerconfigjson).
+imagePullSecrets: []
+
+# Secrets are NOT rendered by this chart by default: production wires the
+# external-secrets operator (ClusterSecretStore), which owns the Secret object.
+# For local/kind validation set secret.create=true and provide the values.
+secret:
+  create: false
+  name: ""            # defaults to <fullname>-secrets
+  sessionSecret: ""    # QUIK_SESSION_SECRET
+  databaseUrl: ""      # QUIK_DATABASE_URL
+  existingSecret: ""   # when set, consumed as-is (external-secrets output)
+
+config:
+  env: production
+  logLevel: info
+  logFormat: json
+  publicUrl: https://quikticket.example.com
+  allowedOrigins: https://quikticket.example.com
+  mcp:
+    enabled: true
+    requireToken: true
+  worker:
+    enabled: true    # the api Deployment also embeds a worker only if true;
+                     # with a worker Deployment, run the api with false.
+  webhookAllowPrivate: false
+  # Off until mail, an IdP, or an external channel is configured.
+  passwordReset: false
+  oidcEnabled: false
+  mfaEnabled: false
+  avatars: false
+  notifyPush: false
+  notifySms: false
+  # Pod startup migrate. Off: the helm hook Job is the only migrator, which
+  # is what prod wants. A first install that also creates the CNPG Cluster
+  # cannot use that hook (it runs before the database exists); that install
+  # sets this true and migrations.enabled false, and the pods retry until
+  # Postgres accepts connections.
+  autoMigrate: false
+  auditRetentionDays: 365
+  authMaxSessions: 5
+  dbMaxConns: 20
+  rate:
+    rps: 25
+    burst: 100
+    ipRps: 60
+    ipBurst: 250
+  storage:
+    driver: s3
+    dir: /var/lib/quikticket/attachments
+    s3:
+      bucket: ""
+      region: us-east-1
+      endpoint: ""
+
+api:
+  replicas: 2
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: "1", memory: 512Mi}
+
+worker:
+  enabled: true
+  replicas: 2   # leader-elected; only one ticks, the rest wait for the lock
+  resources:
+    requests: {cpu: 50m, memory: 96Mi}
+    limits: {cpu: 500m, memory: 256Mi}
+
+web:
+  replicas: 2
+  resources:
+    requests: {cpu: 50m, memory: 96Mi}
+    limits: {cpu: 500m, memory: 256Mi}
+  # Baked into the image at build time (adapter-node CSRF origin check).
+  trustedOrigins: https://quikticket.example.com
+
+service:
+  type: ClusterIP
+  apiPort: 8080
+  webPort: 3000
+
+ingress:
+  enabled: true
+  className: traefik
+  annotations: {}
+  hosts:
+    - host: quikticket.example.com
+      paths: ["/"]
+  tls:
+    enabled: true
+    secretName: quikticket-tls
+    # set to a ClusterIssuer name to have cert-manager issue the cert
+    clusterIssuer: ""
+
+networkPolicy:
+  enabled: true
+
+pdb:
+  enabled: true
+
+hpa:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPU: 70
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# A numeric runAsUser is mandatory with runAsNonRoot: Kubernetes cannot prove
+# a named image USER (distroless "nonroot", nodejs "node") is non-root.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532      # api image: distroless nonroot
+  runAsGroup: 65532
+  seccompProfile: {type: RuntimeDefault}
+
+webPodSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000       # web image: node
+  runAsGroup: 1000
+  seccompProfile: {type: RuntimeDefault}
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: ["ALL"]}
+
+# CloudNativePG is referenced, not installed, by this chart: the cluster CR is
+# created by the postgres add-on template when enabled, and the operator is a
+# cluster-wide prerequisite (docs/DEPLOY_K8S.md).
+postgres:
+  cnpg:
+    enabled: false
+    name: quikticket-pg
+    instances: 2
+    storageSize: 20Gi
+    storageClass: ""
+    # Grants CNPG's -superuser secret so bootstrap scripts can seed (the RLS
+    # migration FORCEs policies; only a true superuser bypasses them). Off by
+    # default; ephemeral turns it on because scripts/ephemeral.sh seeds there.
+    superuserAccess: false
+    # Prefer the official image catalog (requires the ClusterImageCatalog
+    # postgresql-minimal-trixie applied cluster-wide, and extensions mounted
+    # via ImageVolume: k8s ≥1.35 or the gate enabled). When set, imageName is
+    # ignored. Pinned imageName is the fallback for older clusters.
+    imageName: ghcr.io/cloudnative-pg/postgresql:18.6
+    imageCatalogName: ""
+    major: 18
+    # Pre-created Secret (username, password) used as bootstrap.initdb.secret.
+    # Empty lets CNPG generate the owner password. Set this when the app DSN
+    # must be known before the cluster exists (a sealed QUIK_DATABASE_URL).
+    bootstrapSecret: ""
+    # Copied onto CNPG pods, PVCs, and services. On clusters running
+    # kube-image-keeper, set kube-image-keeper.enix.io/image-caching-policy
+    # to ignore or the operator restart-loops the primary.
+    inheritedLabels: {}
+    # e.g. [{name: pgvector}] — resolved from the catalog, or give an
+    # explicit image.reference without a catalog.
+    extensions: []
+    # SQL run once as superuser on the app database after initdb, e.g.
+    # ["CREATE EXTENSION IF NOT EXISTS vector;"] when mounting pgvector.
+    postInitApplicationSQL: []
+    # Role the RLS migration expects to exist (internal migration hardcodes
+    # quikticket_app). CNPG's initdb owner has no CREATEROLE and 1.30's
+    # managed.roles did not reconcile for us, so the chart creates it via
+    # initdb postInitApplicationSQL. The default password matches the
+    # migration's dev password; override per environment.
+    appRole:
+      create: true
+      name: quikticket_app
+      password: "quikticket-app-dev"
+    # Connection pooling via CNPG's bundled pgbouncer.
+    pooler:
+      enabled: true
+      size: 2
+      mode: pooling
+    backup:
+      enabled: false
+      # object store for barman-cloud; endpoint/bucket/secret are required when enabled
+      endpoint: ""
+      destinationPath: ""
+      secretName: ""
+      schedule: "30 2 * * *"
+
+# Ephemeral (per-PR) namespaces get a TTL controller on top: a CronJob that
+# deletes the namespace once the PR closes (label qt.io/ttl set by CI).
+ephemeral:
+  ttl:
+    enabled: false
+    image: alpine/k8s:1.34.12
+    schedule: "*/30 * * * *"
+
+# Migrations: a pre-upgrade Job (helm hook) so schema lands before new pods.
+migrations:
+  enabled: true
+  backoffLimit: 3

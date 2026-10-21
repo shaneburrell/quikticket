@@ -1,0 +1,1298 @@
+---
+openapi: 3.1.0
+info:
+  title: quikticket API
+  version: 1.0.0
+  description: >
+    AI-first ITSM platform. Every capability here also exists as an MCP tool
+    behind /mcp with identical permissions. Auth: session cookie (qt_session,
+    CSRF header X-CSRF-Token on writes) or `Authorization: Bearer <api token>`.
+    Errors are RFC 9457 problem+json with an extra `code` field.
+  license: {name: MIT}
+servers:
+  - {url: /api/v1}
+tags:
+  - {name: meta}
+  - {name: auth}
+  - {name: tickets}
+  - {name: routing}
+  - {name: notifications}
+  - {name: sla}
+  - {name: cmdb}
+  - {name: change}
+  - {name: catalog}
+  - {name: kb}
+  - {name: ai}
+  - {name: reports}
+  - {name: problem}
+  - {name: oncall}
+  - {name: audit}
+  - {name: emailin}
+  - {name: export}
+  - {name: features}
+  - {name: imports}
+  - {name: onboarding}
+
+paths:
+  /ping:
+    get: {tags: [meta], summary: Liveness with tenant context, operationId: ping, responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {description: problem, content: {application/problem+json: {schema: {$ref: "#/components/schemas/Problem"}}}}}}
+  /stats:
+    get: {tags: [meta], summary: Tenant counters for the dashboard, operationId: stats, responses: {"200": {description: ok, content: {application/json: {schema: {type: object, additionalProperties: {type: integer}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /whoami:
+    get: {tags: [meta], summary: Caller identity and effective permissions, operationId: whoami, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {$ref: "#/components/schemas/Whoami"}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /openapi.yaml:
+    get:
+      tags: [meta]
+      summary: This document
+      operationId: openapiYaml
+      responses: {"200": {description: YAML, content: {application/yaml: {schema: {type: string}}}}}
+
+  /auth/login:
+    post:
+      tags: [auth]
+      summary: Password login (sets qt_session + csrf cookies)
+      operationId: login
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [email, password, tenant], properties: {email: {type: string}, password: {type: string}, tenant: {type: string}}}}}}
+      responses:
+        "200": {description: session, content: {application/json: {schema: {type: object, properties: {csrf_token: {type: string}, expires_at: {type: string, format: date-time}}}}}}
+        default: {$ref: "#/components/responses/Problem"}
+  /auth/logout:
+    post: {tags: [auth], summary: End session, operationId: logout, security: [{CookieAuth: []}], responses: {"204": {description: gone}, default: {$ref: "#/components/responses/Problem"}}}
+  /auth/permissions:
+    get: {tags: [auth], summary: Effective permission list, operationId: myPermissions, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {permissions: {type: array, items: {type: string}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /auth/roles:
+    get: {tags: [auth], summary: Roles and their permission matrix, operationId: roles, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {roles: {type: array, items: {$ref: "#/components/schemas/Role"}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /auth/invite:
+    post:
+      tags: [auth]
+      summary: Invite a user (returns invite token once)
+      operationId: invite
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [email, role], properties: {email: {type: string}, role: {type: string}}}}}}
+      responses: {"200": {description: invite, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}
+  /auth/invite/accept:
+    post:
+      tags: [auth]
+      summary: Accept an invite (public)
+      operationId: acceptInvite
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [token, password], properties: {token: {type: string}, password: {type: string}, name: {type: string}}}}}}
+      responses: {"204": {description: accepted}, default: {$ref: "#/components/responses/Problem"}}
+  /auth/password/reset/request:
+    post:
+      tags: [auth]
+      summary: Request a password-reset email when the operator flag is enabled
+      operationId: requestPasswordReset
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [email], properties: {email: {type: string, format: email}}}}}}
+      responses: {"200": {description: accepted without revealing whether the account exists}, default: {$ref: "#/components/responses/Problem"}}
+  /auth/password/reset/confirm:
+    post:
+      tags: [auth]
+      summary: Consume a password-reset token
+      operationId: confirmPasswordReset
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [token, password], properties: {token: {type: string}, password: {type: string, minLength: 10}}}}}}
+      responses: {"200": {description: password changed and existing sessions revoked}, default: {$ref: "#/components/responses/Problem"}}
+  /auth/oidc/start:
+    get:
+      tags: [auth]
+      summary: Begin operator-configured OIDC login
+      operationId: oidcStart
+      responses: {"302": {description: redirect to the identity provider}, default: {$ref: "#/components/responses/Problem"}}
+  /auth/oidc/callback:
+    get:
+      tags: [auth]
+      summary: Complete OIDC authorization-code login
+      operationId: oidcCallback
+      parameters:
+        - {name: code, in: query, required: true, schema: {type: string}}
+        - {name: state, in: query, required: true, schema: {type: string}}
+      responses: {"302": {description: session established and redirected to the web application}, default: {$ref: "#/components/responses/Problem"}}
+  /me/profile:
+    patch:
+      tags: [auth]
+      summary: Update the signed-in user's profile
+      operationId: updateMyProfile
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [display_name], properties: {display_name: {type: string}, title: {type: string}, phone: {type: string}, locale: {type: string}, timezone: {type: string}}}}}}
+      responses: {"200": {description: updated profile, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}
+  /me/password:
+    post:
+      tags: [auth]
+      summary: Change the signed-in user's password and revoke other sessions
+      operationId: changeMyPassword
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [current_password, new_password], properties: {current_password: {type: string}, new_password: {type: string, minLength: 10}}}}}}
+      responses: {"200": {description: password changed}, default: {$ref: "#/components/responses/Problem"}}
+  /me/sessions:
+    get: {tags: [auth], summary: List the signed-in user's live sessions, operationId: listMySessions, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: sessions, content: {application/json: {schema: {type: object, properties: {sessions: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /me/sessions/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [auth], summary: Revoke another session owned by the signed-in user, operationId: revokeMySession, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: revoked}, default: {$ref: "#/components/responses/Problem"}}}
+  /me/mfa/enroll:
+    post: {tags: [auth], summary: Stage a TOTP authenticator when MFA is enabled, operationId: enrollMyMFA, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: enrollment secret and otpauth URL, content: {application/json: {schema: {type: object, properties: {secret: {type: string}, otpauth_url: {type: string}, enabled: {type: boolean}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /me/mfa/confirm:
+    post:
+      tags: [auth]
+      summary: Confirm a staged TOTP authenticator
+      operationId: confirmMyMFA
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [code], properties: {code: {type: string}}}}}}
+      responses: {"200": {description: authenticator enabled}, default: {$ref: "#/components/responses/Problem"}}
+  /me/avatar:
+    post:
+      tags: [auth]
+      summary: Upload the signed-in user's avatar when avatars are enabled
+      operationId: uploadMyAvatar
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {multipart/form-data: {schema: {type: object, required: [file], properties: {file: {type: string, format: binary}}}}}}
+      responses: {"200": {description: avatar URL}, default: {$ref: "#/components/responses/Problem"}}
+  /avatars/{file}:
+    get:
+      tags: [auth]
+      summary: Download an avatar owned by the signed-in user's tenant
+      operationId: downloadAvatar
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      parameters:
+        - {name: file, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: Image bytes with X-Content-Type-Options nosniff
+          headers:
+            X-Content-Type-Options: {schema: {type: string, enum: [nosniff]}}
+            Cache-Control: {schema: {type: string, example: "private, max-age=60"}}
+            Content-Length: {schema: {type: integer}}
+          content:
+            image/png: {schema: {type: string, format: binary}}
+            image/jpeg: {schema: {type: string, format: binary}}
+            image/gif: {schema: {type: string, format: binary}}
+            image/webp: {schema: {type: string, format: binary}}
+            application/octet-stream: {schema: {type: string, format: binary}}
+        default: {$ref: "#/components/responses/Problem"}
+  /oauth/introspect:
+    post:
+      tags: [auth]
+      summary: RFC 7662-style token introspection (own token, or token:manage)
+      operationId: introspect
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [token], properties: {token: {type: string}}}}}}
+      responses:
+        "200": {description: RFC 7662 body, content: {application/json: {schema: {type: object, required: [active], properties: {active: {type: boolean}, username: {type: string}, scope: {type: string}, exp: {type: integer}, sub: {type: string}, tenant: {type: string}}}}}}
+        default: {$ref: "#/components/responses/Problem"}
+  /tokens:
+    get: {tags: [auth], summary: List API tokens, operationId: listTokens, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {tokens: {type: array, items: {$ref: "#/components/schemas/Token"}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post:
+      tags: [auth]
+      summary: Mint an API token (plaintext shown once)
+      operationId: createToken
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [name], properties: {name: {type: string}, scopes: {type: array, items: {type: string}}, expires_in: {type: string, example: 720h}}}}}}
+      responses: {"200": {description: token, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/Token"}, {type: object, properties: {token: {type: string}}}]}}}}, default: {$ref: "#/components/responses/Problem"}}
+  /tokens/{id}:
+    delete: {tags: [auth], summary: Revoke a token, operationId: revokeToken, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{$ref: "#/components/parameters/PathId"}], responses: {"204": {description: revoked}, default: {$ref: "#/components/responses/Problem"}}}
+
+  /ticket-schema:
+    get: {tags: [tickets], summary: "Types, workflow and fields contract", operationId: ticketSchema, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: schema, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /ticket-workflow/statuses:
+    post:
+      tags: [tickets]
+      summary: Add a status to one ticket type (admin)
+      operationId: workflowStatusAdd
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [type, name, category], properties: {type: {type: string}, name: {type: string}, category: {type: string, enum: [open, pending, resolved, closed, canceled]}, is_default: {type: boolean}, is_final: {type: boolean}}}}}}
+      responses: {"201": {description: status created}, default: {$ref: "#/components/responses/Problem"}}
+  /ticket-workflow/statuses/{key}:
+    parameters: [{$ref: "#/components/parameters/KeyParam"}]
+    delete: {tags: [tickets], summary: Delete a non-default status (admin), operationId: workflowStatusDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /ticket-workflow/fields:
+    post:
+      tags: [tickets]
+      summary: Add a custom field to one ticket type (admin)
+      operationId: workflowFieldAdd
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [type, key, label], properties: {type: {type: string}, key: {type: string}, label: {type: string}, options: {type: array, items: {type: string}}, required_on_create: {type: boolean}, show_in_list: {type: boolean}}}}}}
+      responses: {"201": {description: field created}, default: {$ref: "#/components/responses/Problem"}}
+  /ticket-workflow/fields/{type}/{key}:
+    parameters:
+      - {name: type, in: path, required: true, schema: {type: string}}
+      - {$ref: "#/components/parameters/KeyParam"}
+    delete: {tags: [tickets], summary: Delete a custom field (admin), operationId: workflowFieldDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /ticket-workflow/transitions:
+    post:
+      tags: [tickets]
+      summary: Add a workflow transition (admin)
+      operationId: workflowTransitionAdd
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [type, from, to], properties: {type: {type: string}, from: {type: string}, to: {type: string}, permission: {type: string}, comment_required: {type: boolean}, required_fields: {type: array, items: {type: string}}}}}}}
+      responses: {"201": {description: transition created}, default: {$ref: "#/components/responses/Problem"}}
+  /ticket-workflow/transitions/{type}/{from}/{to}:
+    parameters:
+      - {name: type, in: path, required: true, schema: {type: string}}
+      - {name: from, in: path, required: true, schema: {type: string}}
+      - {name: to, in: path, required: true, schema: {type: string}}
+    delete: {tags: [tickets], summary: Delete an exact workflow transition (admin), operationId: workflowTransitionDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /saved-views:
+    get: {tags: [tickets], summary: List own and tenant-shared saved views, operationId: savedViewsList, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: domain, in: query, schema: {type: string, default: tickets}}], responses: {"200": {description: views, content: {application/json: {schema: {type: object, properties: {views: {type: array, items: {$ref: "#/components/schemas/SavedView"}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post:
+      tags: [tickets]
+      summary: Create or replace the caller's saved view
+      operationId: savedViewSave
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [name], properties: {name: {type: string}, domain: {type: string}, query_params: {type: object}, columns: {type: array, items: {type: string}}, view_mode: {type: string}, is_shared: {type: boolean}}}}}}
+      responses: {"200": {description: replaced, content: {application/json: {schema: {$ref: "#/components/schemas/SavedView"}}}}, "201": {description: created, content: {application/json: {schema: {$ref: "#/components/schemas/SavedView"}}}}, default: {$ref: "#/components/responses/Problem"}}
+  /saved-views/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [tickets], summary: Delete an own saved view, operationId: savedViewDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /tickets:
+    get:
+      tags: [tickets]
+      summary: Filter + full-text search (keyset cursor)
+      operationId: searchTickets
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      parameters:
+        - {name: q, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string}}
+        - {name: priority, in: query, schema: {type: string}}
+        - {name: type, in: query, schema: {type: string}}
+        - {name: tag, in: query, schema: {type: string}}
+        - {name: assignee, in: query, schema: {type: string}, description: me | none | user id}
+        - {name: requester, in: query, schema: {type: string}}
+        - {name: queue, in: query, schema: {type: string}}
+        - {name: open, in: query, schema: {type: boolean}}
+        - {name: sort, in: query, schema: {type: string}}
+        - {name: dir, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses: {"200": {description: page, content: {application/json: {schema: {type: object, properties: {tickets: {type: array, items: {$ref: "#/components/schemas/Ticket"}}, next_cursor: {type: ["string", "null"]}, total: {type: integer}}}}}}, default: {$ref: "#/components/responses/Problem"}}
+    post:
+      tags: [tickets]
+      summary: Create a ticket
+      operationId: createTicket
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [type, title], properties: {type: {type: string}, title: {type: string}, description: {type: string}, impact: {type: string}, urgency: {type: string}, priority: {type: string}, category: {type: string}, subcategory: {type: string}, tags: {type: array, items: {type: string}}, custom_fields: {type: object}, requester_id: {type: string}, assignee_id: {type: string}, status: {type: string}, comment: {type: string}}}}}}
+      responses: {"201": {description: created, content: {application/json: {schema: {$ref: "#/components/schemas/Ticket"}}}}, default: {$ref: "#/components/responses/Problem"}}
+  /tickets/bulk:
+    post:
+      tags: [tickets]
+      summary: Assign/priority/status over ≤100 ids, per-row results
+      operationId: bulkTickets
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [ids], properties: {ids: {type: array, maxItems: 100, items: {type: string}}, assignee_id: {type: string}, unassign: {type: boolean}, priority: {type: string}, status: {type: string}, comment: {type: string}}}}}}
+      responses: {"200": {description: per-row results, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}
+  /tickets/queue:
+    get: {tags: [tickets], summary: My queue, operationId: myQueue, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {tickets: {type: array, items: {$ref: "#/components/schemas/Ticket"}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /tickets/{id}:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get:
+      tags: [tickets]
+      summary: Ticket detail (with transitions, links, comments, attachments)
+      operationId: getTicket
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      responses: {"200": {description: detail, headers: {ETag: {schema: {type: string}}}, content: {application/json: {schema: {$ref: "#/components/schemas/TicketDetail"}}}}, default: {$ref: "#/components/responses/Problem"}}
+    patch:
+      tags: [tickets]
+      summary: Update fields (If-Match or expected_version for optimistic locking)
+      operationId: updateTicket
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      parameters: [{name: If-Match, in: header, schema: {type: string}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {title: {type: string}, description: {type: string}, impact: {type: string}, urgency: {type: string}, priority: {type: string}, category: {type: string}, subcategory: {type: string}, tags: {type: array, items: {type: string}}, custom_fields: {type: object}, assignee_id: {type: string}, unassign: {type: boolean}, requester_id: {type: string}, expected_version: {type: integer}}}}}}
+      responses: {"200": {description: updated, content: {application/json: {schema: {$ref: "#/components/schemas/Ticket"}}}}, "412": {description: precondition failed, content: {application/problem+json: {schema: {$ref: "#/components/schemas/Problem"}}}}, default: {$ref: "#/components/responses/Problem"}}
+    delete: {tags: [tickets], summary: Delete (admin), operationId: deleteTicket, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /tickets/{id}/transitions:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get: {tags: [tickets], summary: Allowed transitions with missing-field reasons, operationId: ticketTransitions, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {transitions: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /tickets/{id}/transition:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    post:
+      tags: [tickets]
+      summary: Move state (confirm:true required to close/resolve/cancel)
+      operationId: transitionTicket
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [to], properties: {to: {type: string}, comment: {type: string}, visibility: {type: string}, fields: {type: object}, confirm: {type: boolean}}}}}}
+      responses: {"200": {description: transitioned, content: {application/json: {schema: {$ref: "#/components/schemas/Ticket"}}}}, default: {$ref: "#/components/responses/Problem"}}
+  /tickets/{id}/withdraw:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    post:
+      tags: [tickets]
+      summary: Withdraw your own request still awaiting approval (hard-gated to the ticket's requester; no staff permission needed)
+      operationId: withdrawTicket
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [comment], properties: {comment: {type: string, description: why the request is withdrawn}}}}}}
+      responses: {"200": {description: withdrawn (closed), content: {application/json: {schema: {$ref: "#/components/schemas/Ticket"}}}}, default: {$ref: "#/components/responses/Problem"}}
+  /tickets/{id}/merge:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    post:
+      tags: [tickets]
+      summary: Atomically merge a duplicate ticket into a primary ticket
+      operationId: mergeTicket
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [into], properties: {into: {type: string}, reason: {type: string}}}}}}
+      responses: {"200": {description: merged, content: {application/json: {schema: {$ref: "#/components/schemas/Ticket"}}}}, default: {$ref: "#/components/responses/Problem"}}
+  /tickets/{id}/presence:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get: {tags: [tickets], summary: Active agent viewers/typers on this ticket, operationId: listTicketPresence, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {presence: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post:
+      tags: [tickets]
+      summary: Report viewing or typing presence on this ticket
+      operationId: reportTicketPresence
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: false, content: {application/json: {schema: {type: object, properties: {state: {type: string, enum: [viewing, typing]}}}}}}
+      responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {presence: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}
+  /macros:
+    get: {tags: [tickets], summary: List canned response macros, operationId: listMacros, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {macros: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post:
+      tags: [tickets]
+      summary: Create or update a canned response macro
+      operationId: upsertMacro
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [name], properties: {name: {type: string}, visibility: {type: string, enum: [shared, personal]}, body_template: {type: string}, comment_visibility: {type: string, enum: [public, internal]}, actions: {type: object}}}}}}
+      responses: {"200": {description: ok}, default: {$ref: "#/components/responses/Problem"}}
+  /macros/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    delete: {tags: [tickets], summary: Delete a macro, operationId: deleteMacro, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /tickets/{id}/macro:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    post:
+      tags: [tickets]
+      summary: Apply a canned response macro to a ticket
+      operationId: applyMacro
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [macro], properties: {macro: {type: string}, dry_run: {type: boolean}}}}}}
+      responses: {"200": {description: applied}, default: {$ref: "#/components/responses/Problem"}}
+  /tickets/{id}/checklist:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get: {tags: [tickets], summary: List checklist items on a ticket, operationId: listChecklist, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post:
+      tags: [tickets]
+      summary: Add or update a checklist item on a ticket
+      operationId: upsertChecklistItem
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [title], properties: {id: {type: string}, title: {type: string}, position: {type: integer}, required: {type: boolean}}}}}}
+      responses: {"201": {description: created}, default: {$ref: "#/components/responses/Problem"}}
+  /tickets/{id}/checklist/{item}:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}, {name: item, in: path, required: true, schema: {type: string}}]
+    patch:
+      tags: [tickets]
+      summary: Toggle checklist item completion
+      operationId: toggleChecklistItem
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [done], properties: {done: {type: boolean}}}}}}
+      responses: {"200": {description: updated}, default: {$ref: "#/components/responses/Problem"}}
+    delete: {tags: [tickets], summary: Delete checklist item, operationId: deleteChecklistItem, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /tickets/{id}/time:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get: {tags: [tickets], summary: List work time entries on a ticket, operationId: listTimeEntries, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {entries: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post:
+      tags: [tickets]
+      summary: Log time worked on a ticket
+      operationId: logTicketTime
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [minutes], properties: {minutes: {type: integer}, billable: {type: boolean}, work_date: {type: string}, note: {type: string}}}}}}
+      responses: {"201": {description: logged}, default: {$ref: "#/components/responses/Problem"}}
+  /tickets/{id}/comments:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get: {tags: [tickets], summary: List comments, operationId: listComments, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {comments: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post:
+      tags: [tickets]
+      summary: Add comment (work notes stay hidden from requesters)
+      operationId: addComment
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [body], properties: {body: {type: string}, visibility: {type: string, enum: [public, work]}}}}}}
+      responses: {"201": {description: added}, default: {$ref: "#/components/responses/Problem"}}
+  /tickets/{id}/activities:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get: {tags: [tickets], summary: Audit timeline, operationId: listActivities, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {activities: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /tickets/{id}/links:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get: {tags: [tickets], summary: Linked tickets, operationId: listLinks, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {links: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post:
+      tags: [tickets]
+      summary: Link another ticket (parent_of | relates_to | duplicated_by)
+      operationId: addLink
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [target, kind], properties: {target: {type: string}, kind: {type: string}}}}}}
+      responses: {"201": {description: linked}, default: {$ref: "#/components/responses/Problem"}}
+  /ticket-links/{link}:
+    parameters: [{name: link, in: path, required: true, schema: {type: string}}]
+    delete: {tags: [tickets], summary: Remove a link, operationId: removeLink, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: removed}, default: {$ref: "#/components/responses/Problem"}}}
+  /tickets/{id}/participants:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get: {tags: [tickets], summary: Watchers and requester, operationId: listParticipants, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /tickets/{id}/watch:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    post: {tags: [tickets], summary: Watch ticket, operationId: watchTicket, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: ok}, default: {$ref: "#/components/responses/Problem"}}}
+    delete: {tags: [tickets], summary: Unwatch ticket, operationId: unwatchTicket, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: ok}, default: {$ref: "#/components/responses/Problem"}}}
+  /tickets/{id}/attachments:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get: {tags: [tickets], summary: List attachments, operationId: listAttachments, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {attachments: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post:
+      tags: [tickets]
+      summary: Upload attachment (multipart, ≤ max body)
+      operationId: uploadAttachment
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {multipart/form-data: {schema: {type: object, required: [file], properties: {file: {type: string, format: binary}}}}}}
+      responses: {"201": {description: stored}, default: {$ref: "#/components/responses/Problem"}}
+  /attachments/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+    get: {tags: [tickets], summary: Download attachment, operationId: downloadAttachment, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: bytes, content: {application/octet-stream: {schema: {type: string, format: binary}}}}, default: {$ref: "#/components/responses/Problem"}}}
+
+  /groups:
+    get: {tags: [routing], summary: Assignment groups, operationId: groupsList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {groups: {type: array, items: {$ref: "#/components/schemas/Group"}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post: {tags: [routing], summary: Create group, operationId: createGroup, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/GroupInput"}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /groups/workload:
+    get: {tags: [routing], summary: Open tickets per member, operationId: groupWorkload, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /groups/{key}:
+    parameters: [{$ref: "#/components/parameters/KeyParam"}]
+    get: {tags: [routing], summary: Group detail with members, operationId: getGroup, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    put: {tags: [routing], summary: Upsert group by key, operationId: upsertGroup, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/GroupInput"}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /queues:
+    get: {tags: [routing], summary: Queues with open counts, operationId: queuesList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {queues: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post: {tags: [routing], summary: Create queue, operationId: createQueue, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [key, name], properties: {key: {type: string}, name: {type: string}, group_key: {type: string}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /queues/{key}:
+    parameters: [{$ref: "#/components/parameters/KeyParam"}]
+    put: {tags: [routing], summary: Upsert queue, operationId: upsertQueue, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /queues/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [routing], summary: Delete queue, operationId: deleteQueue, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /routing-rules:
+    get: {tags: [routing], summary: Rules in evaluation order, operationId: rulesList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {rules: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post: {tags: [routing], summary: Create routing rule, operationId: createRule, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/RuleInput"}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /routing-rules/{key}:
+    parameters: [{$ref: "#/components/parameters/KeyParam"}]
+    put: {tags: [routing], summary: Upsert routing rule, operationId: upsertRule, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/RuleInput"}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /routing-rules/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [routing], summary: Delete rule, operationId: deleteRule, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /routing/simulate:
+    post:
+      tags: [routing]
+      summary: Dry-run routing rules against a hypothetical ticket payload
+      operationId: simulateRouting
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object}}}}
+      responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}
+  /tickets/{id}/explain:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get: {tags: [routing], summary: Rule execution trace and explainability for a ticket, operationId: explainTicket, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /automations:
+    get: {tags: [routing], summary: List post-create and scheduled automation rules, operationId: listAutomations, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {automations: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post: {tags: [routing], summary: Create or update an automation rule, operationId: upsertAutomation, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /automations/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [routing], summary: Delete automation rule, operationId: deleteAutomation, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+
+  /notifications:
+    get: {tags: [notifications], summary: "Inbox (unread filter, paging)", operationId: inbox, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: unread, in: query, schema: {type: boolean}}, {name: limit, in: query, schema: {type: integer}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {type: object}}, unread: {type: integer}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /notifications/{id}/read:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    post: {tags: [notifications], summary: Mark one read, operationId: markRead, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok}, default: {$ref: "#/components/responses/Problem"}}}
+  /notifications/read-all:
+    post: {tags: [notifications], summary: Mark all read, operationId: markAllRead, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok}, default: {$ref: "#/components/responses/Problem"}}}
+  /notifications/prefs:
+    get: {tags: [notifications], summary: Channel and digest preferences, operationId: getPrefs, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    put: {tags: [notifications], summary: Set preferences, operationId: setPrefs, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {channels: {type: object}, digest: {type: string, enum: [instant, daily, off]}, quiet_hours: {type: object}}}}}}, responses: {"200": {description: ok}, default: {$ref: "#/components/responses/Problem"}}}
+  /events/stream:
+    get:
+      tags: [notifications]
+      summary: SSE stream (no gzip, no timeout)
+      operationId: eventStream
+      security: [{CookieAuth: []}, {BearerAuth: []}]
+      responses: {"200": {description: event stream, content: {text/event-stream: {schema: {type: string}}}}, default: {$ref: "#/components/responses/Problem"}}
+
+  /tickets/{id}/sla:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get: {tags: [sla], summary: Timers and risk on one ticket, operationId: ticketSLA, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /tickets/{id}/rating:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get: {tags: [tickets], summary: "Caller's rating plus the ticket average", operationId: ticketRatingGet, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {$ref: "#/components/schemas/RatingView"}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post: {tags: [tickets], summary: "Rate a ticket 1..5 (requester only; re-rating replaces)", operationId: ticketRate, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/RatingInput"}}}}, responses: {"201": {description: stored, content: {application/json: {schema: {type: object, properties: {rating: {$ref: "#/components/schemas/TicketRating"}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /reports/summary:
+    get: {tags: [reports], summary: "Dashboard rollup: volume, backlog, SLA attainment, change success, CSAT", operationId: reportSummary, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: days, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 365, default: 30}}], responses: {"200": {description: ok, content: {application/json: {schema: {$ref: "#/components/schemas/ReportSummary"}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /audit:
+    get: {tags: [audit], summary: "Tamper-evident audit trail, newest first (audit:read)", operationId: auditList, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: actor, in: query, schema: {type: string}}, {name: entity, in: query, schema: {type: string}}, {name: entity_id, in: query, schema: {type: string}}, {name: action, in: query, schema: {type: string}}, {name: from, in: query, schema: {type: string, format: date-time}}, {name: to, in: query, schema: {type: string, format: date-time}}, {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500}}, {name: cursor, in: query, schema: {type: string}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {entries: {type: array, items: {$ref: "#/components/schemas/AuditEntry"}}, next_cursor: {type: string}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /audit/export:
+    get: {tags: [audit], summary: "Audit trail as CSV (governance export, audit:read)", operationId: auditExport, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: actor, in: query, schema: {type: string}}, {name: entity, in: query, schema: {type: string}}, {name: entity_id, in: query, schema: {type: string}}, {name: action, in: query, schema: {type: string}}, {name: from, in: query, schema: {type: string, format: date-time}}, {name: to, in: query, schema: {type: string, format: date-time}}], responses: {"200": {description: "CSV stream", content: {"text/csv": {schema: {type: string}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /audit/verify:
+    post: {tags: [audit], summary: "Recompute the tenant hash chain and report integrity", operationId: auditVerify, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {$ref: "#/components/schemas/AuditVerifyReport"}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /email/ingestions:
+    get: {tags: [emailin], summary: "Inbound mail ledger: who mailed what, ticket landed or why it failed (tickets:read_all)", operationId: emailIngestions, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /imports/users:
+    post: {tags: [imports], summary: "Bulk-invite users from CSV body; people are invited, never created (user:invite)", operationId: usersImport, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: dry_run, in: query, schema: {type: string, enum: ["1"]}}], requestBody: {required: true, content: {"text/csv": {schema: {type: string}}}}, responses: {"200": {description: "per-row report", content: {application/json: {schema: {$ref: "#/components/schemas/ImportReport"}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /imports/tickets:
+    post: {tags: [imports], summary: "Bulk-create tickets from CSV body through the normal create path (tickets:create)", operationId: ticketsImport, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: dry_run, in: query, schema: {type: string, enum: ["1"]}}], requestBody: {required: true, content: {"text/csv": {schema: {type: string}}}}, responses: {"200": {description: "per-row report", content: {application/json: {schema: {$ref: "#/components/schemas/ImportReport"}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /export/tenant:
+    get: {tags: [export], summary: "Whole-tenant data bundle, GDPR / exit portability (tenant:export, admin only)", operationId: tenantExport, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: download, in: query, schema: {type: string, enum: ["1"]}}], responses: {"200": {description: "JSON bundle; truncation and masking are declared in the payload", content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /onboarding/status:
+    get: {tags: [onboarding], summary: "Live setup checklist derived from tenant counts, never a stored flag (user:invite)", operationId: onboardingStatus, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {tenant: {type: string}, complete: {type: boolean}, items: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /features:
+    get: {tags: [features], summary: "Tenant feature flags: registry defaults merged with overrides (any signed-in caller — the UI needs the state to hide what is off)", operationId: featuresList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {features: {type: array, items: {$ref: "#/components/schemas/FeatureFlag"}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /features/{key}:
+    put: {tags: [features], summary: "Toggle a tenant feature flag; unknown keys refused, registry decides what exists (feature:manage)", operationId: featureSet, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: key, in: path, required: true, schema: {type: string}}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [enabled], properties: {enabled: {type: boolean}, note: {type: string}}}}}}, responses: {"200": {description: "merged flag list after the change", content: {application/json: {schema: {type: object, properties: {features: {type: array, items: {$ref: "#/components/schemas/FeatureFlag"}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /sla/policies:
+    get: {tags: [sla], summary: Policies, operationId: slaPoliciesList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {policies: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /sla/policies/{name}:
+    parameters: [{name: name, in: path, required: true, schema: {type: string}}]
+    put: {tags: [sla], summary: Upsert policy, operationId: slaPolicyUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [name], properties: {name: {type: string}, sort: {type: integer}, conditions: {type: array, items: {type: object}}, calendar: {type: string}, first_response_minutes: {type: integer}, first_fix_minutes: {type: integer}, resolution_minutes: {type: integer}, warn_percent: {type: integer}, pause_statuses: {type: array, items: {type: string}}, escalate_group: {type: string}, escalate_priority: {type: string}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /sla/policies/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [sla], summary: Delete policy, operationId: slaPolicyDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /sla/calendars:
+    get: {tags: [sla], summary: Business calendars, operationId: slaCalendarsList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /sla/calendars/{name}:
+    parameters: [{name: name, in: path, required: true, schema: {type: string}}]
+    put: {tags: [sla], summary: Upsert calendar (holidays + windows), operationId: slaCalendarUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [name], properties: {name: {type: string}, timezone: {type: string}, windows: {type: array, items: {type: object}}, holidays: {type: array, items: {type: object}}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /sla/calendars/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [sla], summary: Delete calendar, operationId: slaCalendarDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /sla/recalc:
+    post: {tags: [sla], summary: Recompute all timers (after policy edits), operationId: slaRecalc, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok}, default: {$ref: "#/components/responses/Problem"}}}
+  /sla/report:
+    get: {tags: [sla], summary: Breach report, operationId: slaReport, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: days, in: query, schema: {type: integer}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /sla/timers:
+    get: {tags: [sla], summary: Active timers, operationId: slaTimers, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+
+  /cmdb/types:
+    get: {tags: [cmdb], summary: CI types, operationId: ciTypesList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {types: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/types/{name}:
+    parameters: [{name: name, in: path, required: true, schema: {type: string}}]
+    put: {tags: [cmdb], summary: Upsert CI type, operationId: ciTypeUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [class], properties: {class: {type: string, enum: [hardware, software, service, virtual]}, description: {type: string}, attribute_schema: {type: object}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/types/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [cmdb], summary: Delete CI type, operationId: ciTypeDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/cis:
+    get: {tags: [cmdb], summary: CI search, operationId: ciSearch, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: q, in: query, schema: {type: string}}, {name: class, in: query, schema: {type: string}}, {name: type, in: query, schema: {type: string}}, {name: status, in: query, schema: {type: string}}, {name: criticality, in: query, schema: {type: string}}, {name: limit, in: query, schema: {type: integer}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {cis: {type: array, items: {$ref: "#/components/schemas/CI"}}, total: {type: integer}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post: {tags: [cmdb], summary: Create CI, operationId: ciCreate, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/CIInput"}}}}, responses: {"201": {description: created, content: {application/json: {schema: {$ref: "#/components/schemas/CI"}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/cis/{ref}:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [cmdb], summary: CI detail, operationId: ciGet, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {$ref: "#/components/schemas/CI"}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    patch: {tags: [cmdb], summary: Update CI, operationId: ciUpdate, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/CIInput"}}}}, responses: {"200": {description: updated}, default: {$ref: "#/components/responses/Problem"}}}
+    delete: {tags: [cmdb], summary: Delete CI, operationId: ciDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/cis/{ref}/merge:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [cmdb], summary: Merge duplicate CI (target wins), operationId: ciMerge, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [into], properties: {into: {type: string}}}}}}, responses: {"200": {description: merged}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/cis/{ref}/relationships:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [cmdb], summary: Edges both directions, operationId: ciRelationships, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {relationships: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/cis/{ref}/windows:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [cmdb], summary: Active maintenance windows, operationId: ciWindows, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/cis/{ref}/tickets:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [cmdb], summary: Tickets linked to CI, operationId: ciTickets, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {tickets: {type: array, items: {$ref: "#/components/schemas/Ticket"}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/relationships:
+    post: {tags: [cmdb], summary: Add edge (runs_on | depends_on | connects_to …), operationId: relationshipAdd, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [source, target, relation], properties: {source: {type: string}, target: {type: string}, relation: {type: string}, notes: {type: string}}}}}}, responses: {"201": {description: added}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/relationships/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [cmdb], summary: Delete edge, operationId: relationshipDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/impact/{ref}:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [cmdb], summary: "Blast radius (hard down cascades, soft degrades)", operationId: ciImpact, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: depth, in: query, schema: {type: integer}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/graph:
+    get: {tags: [cmdb], summary: Whole-graph payload for the map view, operationId: cmdbGraph, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/services:
+    get: {tags: [cmdb], summary: Business services with health rollups, operationId: servicesList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/services/{name}:
+    parameters: [{name: name, in: path, required: true, schema: {type: string}}]
+    put: {tags: [cmdb], summary: Upsert business service, operationId: serviceUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [criticality], properties: {criticality: {type: string}, owner: {type: string}, description: {type: string}, cis: {type: array, items: {type: string}}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/services/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [cmdb], summary: Delete service, operationId: serviceDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/windows:
+    get: {tags: [cmdb], summary: Maintenance windows, operationId: windowsList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/windows/{name}:
+    parameters: [{name: name, in: path, required: true, schema: {type: string}}]
+    put: {tags: [cmdb], summary: Upsert maintenance window, operationId: windowUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [start, end], properties: {start: {type: string, format: date-time}, end: {type: string, format: date-time}, cis: {type: array, items: {type: string}}, description: {type: string}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/windows/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [cmdb], summary: Delete window, operationId: windowDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/assets:
+    get: {tags: [cmdb], summary: Asset ledger search, operationId: assetsSearch, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: q, in: query, schema: {type: string}}, {name: status, in: query, schema: {type: string}}, {name: class, in: query, schema: {type: string}}, {name: limit, in: query, schema: {type: integer}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/assets/{tag}:
+    parameters: [{name: tag, in: path, required: true, schema: {type: string}}]
+    put: {tags: [cmdb], summary: Upsert asset by tag, operationId: assetUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [name], properties: {name: {type: string}, class: {type: string}, status: {type: string}, ci: {type: string}, assigned_to: {type: string}, location: {type: string}, cost_cents: {type: integer}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/assets/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [cmdb], summary: Delete asset, operationId: assetDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/assets/{tag}/checkout:
+    parameters: [{name: tag, in: path, required: true, schema: {type: string}}]
+    post: {tags: [cmdb], summary: Check out asset to a tenant user, operationId: assetCheckout, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [user], properties: {user: {type: string}, condition: {type: string}, note: {type: string}}}}}}, responses: {"200": {description: checked out}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/assets/{tag}/checkin:
+    parameters: [{name: tag, in: path, required: true, schema: {type: string}}]
+    post: {tags: [cmdb], summary: Check in asset back to inventory, operationId: assetCheckin, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: false, content: {application/json: {schema: {type: object, properties: {status: {type: string}, condition: {type: string}, note: {type: string}}}}}}, responses: {"200": {description: checked in}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/assets/{tag}/custody:
+    parameters: [{name: tag, in: path, required: true, schema: {type: string}}]
+    get: {tags: [cmdb], summary: Asset custody log, operationId: assetCustodyList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/contracts:
+    get: {tags: [cmdb], summary: Contracts, operationId: contractsList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/contracts/{number}:
+    parameters: [{name: number, in: path, required: true, schema: {type: string}}]
+    put: {tags: [cmdb], summary: Upsert contract, operationId: contractUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/contracts/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [cmdb], summary: Delete contract, operationId: contractDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/licenses:
+    get: {tags: [cmdb], summary: Software licenses, operationId: licensesList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/licenses/{name}:
+    parameters: [{name: name, in: path, required: true, schema: {type: string}}]
+    put: {tags: [cmdb], summary: Upsert license, operationId: licenseUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /cmdb/licenses/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [cmdb], summary: Delete license, operationId: licenseDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /discovery/inventory:
+    post:
+      tags: [cmdb]
+      summary: Submit discovered inventory (reconciles)
+      operationId: discoveryInventory
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/DiscoveryInventory"}}}}
+      responses: {"200": {description: reconciled summary}, default: {$ref: "#/components/responses/Problem"}}
+  /discovery/reconciliation:
+    get: {tags: [cmdb], summary: Reconciliation report, operationId: discoveryReconciliation, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /tickets/{id}/cis:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}]
+    get: {tags: [cmdb], summary: CIs linked to ticket, operationId: ticketCIsList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post: {tags: [cmdb], summary: Link CI to ticket, operationId: ticketCILink, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [ci], properties: {ci: {type: string}}}}}}, responses: {"200": {description: linked}, default: {$ref: "#/components/responses/Problem"}}}
+  /tickets/{id}/cis/{ciref}:
+    parameters: [{$ref: "#/components/parameters/TicketRef"}, {name: ciref, in: path, required: true, schema: {type: string}}]
+    delete: {tags: [cmdb], summary: Unlink CI from ticket, operationId: ticketCIUnlink, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: unlinked}, default: {$ref: "#/components/responses/Problem"}}}
+
+  /changes:
+    get: {tags: [change], summary: Change search, operationId: changeSearch, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: q, in: query, schema: {type: string}}, {name: state, in: query, schema: {type: string}}, {name: kind, in: query, schema: {type: string}}, {name: risk, in: query, schema: {type: string}}, {name: ci, in: query, schema: {type: string}}, {name: limit, in: query, schema: {type: integer}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {changes: {type: array, items: {$ref: "#/components/schemas/Change"}}, total: {type: integer}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post: {tags: [change], summary: Create change, operationId: changeCreate, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/ChangeInput"}}}}, responses: {"201": {description: created, content: {application/json: {schema: {$ref: "#/components/schemas/Change"}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /changes/{ref}:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [change], summary: Change detail, operationId: changeGet, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {$ref: "#/components/schemas/Change"}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    patch: {tags: [change], summary: Update change (draft-time fields), operationId: changeUpdate, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/ChangeInput"}}}}, responses: {"200": {description: updated}, default: {$ref: "#/components/responses/Problem"}}}
+    delete: {tags: [change], summary: Delete draft change, operationId: changeDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /changes/{ref}/transition:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [change], summary: ITIL transition (guards per state), operationId: changeTransition, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [to], properties: {to: {type: string}, notes: {type: string}, scheduled_start: {type: string, format: date-time}, scheduled_end: {type: string, format: date-time}, close_reason: {type: string}}}}}}, responses: {"200": {description: transitioned}, default: {$ref: "#/components/responses/Problem"}}}
+  /changes/{ref}/submit:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [change], summary: Submit for approval, operationId: changeSubmit, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: false, content: {application/json: {schema: {type: object, properties: {comment: {type: string}}}}}}, responses: {"200": {description: submitted}, default: {$ref: "#/components/responses/Problem"}}}
+  /changes/{ref}/approvals:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [change], summary: Approval requests with steps, operationId: changeApprovals, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {approvals: {type: array, items: {$ref: "#/components/schemas/ApprovalRequest"}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /changes/{ref}/approve:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [change], summary: Approve active step (candidate-gated), operationId: changeApprove, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: false, content: {application/json: {schema: {type: object, properties: {comment: {type: string}}}}}}, responses: {"200": {description: decision recorded, content: {application/json: {schema: {type: object, properties: {outcome: {type: string}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /changes/{ref}/reject:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [change], summary: Reject request (veto), operationId: changeReject, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: false, content: {application/json: {schema: {type: object, properties: {comment: {type: string}}}}}}, responses: {"200": {description: decision recorded}, default: {$ref: "#/components/responses/Problem"}}}
+  /changes/{ref}/conflicts:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [change], summary: Overlapping changes and CI collisions, operationId: changeConflicts, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /changes/{ref}/cis:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [change], summary: CIs touched by change, operationId: changeCIs, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /changes/{ref}/audit:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [change], summary: Change audit trail, operationId: changeAudit, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {audit: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /change-models:
+    get: {tags: [change], summary: Standard change models, operationId: changeModelsList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {models: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /change-models/{name}:
+    parameters: [{name: name, in: path, required: true, schema: {type: string}}]
+    put: {tags: [change], summary: Upsert standard model (pre-approved), operationId: changeModelUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [risk], properties: {risk: {type: string}, impact: {type: string}, ci: {type: string}, implementation_plan: {type: string}, backout_plan: {type: string}, tasks: {type: array, items: {type: string}}, risk_cap: {type: string}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /change-models/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [change], summary: Delete model, operationId: changeModelDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /releases:
+    get: {tags: [change], summary: Releases, operationId: releasesList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /releases/{name}:
+    parameters: [{name: name, in: path, required: true, schema: {type: string}}]
+    put: {tags: [change], summary: Upsert release, operationId: releaseUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [planned_start, planned_end], properties: {planned_start: {type: string, format: date-time}, planned_end: {type: string, format: date-time}, description: {type: string}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /releases/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [change], summary: Delete release, operationId: releaseDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /change-freezes:
+    get: {tags: [change], summary: Change freeze windows, operationId: changeFreezesList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post: {tags: [change], summary: Upsert change freeze window, operationId: changeFreezeUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [name, starts_at, ends_at], properties: {name: {type: string}, reason: {type: string}, starts_at: {type: string, format: date-time}, ends_at: {type: string, format: date-time}, scope_service: {type: string}, enforcement: {type: string, enum: [warn, block]}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /change-freezes/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [change], summary: Delete change freeze window, operationId: changeFreezeDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /approvals/pending:
+    get: {tags: [change], summary: My approval inbox (changes + catalog orders), operationId: approvalsPending, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {approvals: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+
+  /catalog:
+    get: {tags: [catalog], summary: Shop view with entitled flags, operationId: catalogBrowse, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {categories: {type: array, items: {type: object}}, items: {type: array, items: {$ref: "#/components/schemas/CatalogItem"}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /catalog/categories/{name}:
+    parameters: [{name: name, in: path, required: true, schema: {type: string}}]
+    put: {tags: [catalog], summary: Upsert category, operationId: catalogCategoryUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {description: {type: string}, icon: {type: string}, sort_order: {type: integer}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+    delete: {tags: [catalog], summary: Delete category, operationId: catalogCategoryDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: deleted rows count}, default: {$ref: "#/components/responses/Problem"}}}
+  /catalog/items/{name}:
+    parameters: [{name: name, in: path, required: true, schema: {type: string}}]
+    put:
+      tags: [catalog]
+      summary: Upsert catalog item (form_schema is a JSON Schema subset)
+      operationId: catalogItemUpsert
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {category: {type: string}, description: {type: string}, icon: {type: string}, form_schema: {type: object}, price_cents: {type: integer}, cost_center: {type: string}, entitlements: {type: array, items: {type: object}}, fulfillment: {type: array, items: {type: object}}, generates: {type: string, enum: ["", ticket, change]}, generate_config: {type: object}, approval_required: {type: boolean}, is_active: {type: boolean}}}}}}
+      responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}
+    delete: {tags: [catalog], summary: Delete item, operationId: catalogItemDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: deleted rows count}, default: {$ref: "#/components/responses/Problem"}}}
+  /catalog/orders:
+    get: {tags: [catalog], summary: Order search (requesters see their own), operationId: catalogOrderSearch, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: state, in: query, schema: {type: string}}, {name: mine, in: query, schema: {type: boolean}}, {name: limit, in: query, schema: {type: integer}}, {name: offset, in: query, schema: {type: integer}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {orders: {type: array, items: {$ref: "#/components/schemas/CatalogOrder"}}, total: {type: integer}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post:
+      tags: [catalog]
+      summary: Place order (multi-line cart)
+      operationId: catalogOrder
+      security: [{BearerAuth: []}, {CookieAuth: []}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [items], properties: {reason: {type: string}, items: {type: array, minItems: 1, items: {type: object, required: [item], properties: {item: {type: string}, quantity: {type: integer}, form_data: {type: object}}}}}}}}}
+      responses: {"201": {description: order, content: {application/json: {schema: {$ref: "#/components/schemas/CatalogOrder"}}}}, default: {$ref: "#/components/responses/Problem"}}
+  /catalog/orders/{ref}:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [catalog], summary: Order detail, operationId: catalogOrderGet, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {$ref: "#/components/schemas/CatalogOrder"}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /catalog/orders/{ref}/audit:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [catalog], summary: Order audit, operationId: catalogOrderAudit, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {audit: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /catalog/orders/{ref}/approve:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [catalog], summary: Approve (candidate-gated; fulfills on approval), operationId: catalogOrderApprove, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: false, content: {application/json: {schema: {type: object, properties: {comment: {type: string}}}}}}, responses: {"200": {description: outcome, content: {application/json: {schema: {type: object, properties: {outcome: {type: string}, order: {$ref: "#/components/schemas/CatalogOrder"}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /catalog/orders/{ref}/reject:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [catalog], summary: Reject order, operationId: catalogOrderReject, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: false, content: {application/json: {schema: {type: object, properties: {comment: {type: string}}}}}}, responses: {"200": {description: outcome}, default: {$ref: "#/components/responses/Problem"}}}
+  /catalog/orders/{ref}/cancel:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [catalog], summary: Withdraw order (requester), operationId: catalogOrderCancel, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: cancelled}, default: {$ref: "#/components/responses/Problem"}}}
+
+  /kb/spaces:
+    get: {tags: [kb], summary: Spaces with article counts, operationId: kbSpaces, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {spaces: {type: array, items: {$ref: "#/components/schemas/KBSpace"}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /kb/spaces/{name}:
+    parameters: [{name: name, in: path, required: true, schema: {type: string}}]
+    put: {tags: [kb], summary: Upsert space, operationId: kbSpaceUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {description: {type: string}, is_private: {type: boolean}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /kb/articles:
+    get: {tags: [kb], summary: Search (FTS + optional semantic), operationId: kbArticleSearch, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: q, in: query, schema: {type: string}}, {name: space, in: query, schema: {type: string}}, {name: ci, in: query, schema: {type: string}}, {name: semantic, in: query, schema: {type: boolean}}, {name: limit, in: query, schema: {type: integer}}, {name: offset, in: query, schema: {type: integer}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {articles: {type: array, items: {$ref: "#/components/schemas/KBArticle"}}, total: {type: integer}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post: {tags: [kb], summary: Create draft article, operationId: kbArticleCreate, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/KBArticleInput"}}}}, responses: {"200": {description: created, content: {application/json: {schema: {$ref: "#/components/schemas/KBArticle"}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /kb/articles/{ref}:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [kb], summary: Article (view counter bumps), operationId: kbArticleGet, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {$ref: "#/components/schemas/KBArticle"}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    patch: {tags: [kb], summary: Edit (each edit = new version), operationId: kbArticleUpdate, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/KBArticleInput"}}}}, responses: {"200": {description: updated}, default: {$ref: "#/components/responses/Problem"}}}
+  /kb/articles/{ref}/transition:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [kb], summary: "Workflow walk (kb:write drafts, kb:publish reviews)", operationId: kbArticleTransition, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [to], properties: {to: {type: string, enum: [draft, in_review, approved, published, archived]}}}}}}, responses: {"200": {description: moved}, default: {$ref: "#/components/responses/Problem"}}}
+  /kb/articles/{ref}/versions:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [kb], summary: Version history, operationId: kbArticleVersions, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {versions: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /kb/articles/{ref}/vote:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [kb], summary: Helpful vote, operationId: kbArticleVote, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [helpful], properties: {helpful: {type: boolean}}}}}}, responses: {"200": {description: counted}, default: {$ref: "#/components/responses/Problem"}}}
+  /kb/dead-links:
+    get: {tags: [kb], summary: Published articles pointing at deleted CIs, operationId: kbDeadLinks, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /kb/suggest:
+    get: {tags: [kb], summary: Resolve-with-this-article suggestions, operationId: kbSuggest, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: text, in: query, required: true, schema: {type: string}}, {name: limit, in: query, schema: {type: integer}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+
+  /ai/status:
+    get: {tags: [ai], summary: Provider availability and engines in use, operationId: aiStatus, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {available: {type: boolean}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /ai/triage/{ref}:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [ai], summary: Classify suggestions + duplicate hint (read-only), operationId: aiTriage, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {engine: {type: string}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /ai/similar/{ref}:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [ai], summary: Nearest tickets (vector or keyword), operationId: aiSimilar, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 20, default: 5}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /ai/summary/{ref}:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [ai], summary: One-paragraph state of play, operationId: aiSummary, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /ai/articles:
+    get: {tags: [ai], summary: Semantic article search, operationId: aiSearchArticles, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: q, in: query, description: "search text (alias: text)", schema: {type: string}}, {name: text, in: query, description: "alias of q", schema: {type: string}}, {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 20, default: 5}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+
+  /webhooks:
+    get: {tags: [notifications], summary: Outbound webhooks, operationId: webhooksList, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post: {tags: [notifications], summary: Create webhook, operationId: webhookCreate, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [key, url], properties: {key: {type: string}, url: {type: string}, secret: {type: string}, events: {type: array, items: {type: string}}, is_active: {type: boolean}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /webhooks/{key}:
+    parameters: [{name: key, in: path, required: true, schema: {type: string}}]
+    put: {tags: [notifications], summary: Upsert webhook, operationId: webhookUpsert, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /webhooks/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [notifications], summary: Delete webhook, operationId: webhookDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+
+  /problems:
+    post: {tags: [problem], summary: "Create problem (RCA fields optional at open)", operationId: problemCreate, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [title], properties: {title: {type: string}, severity: {type: string}, detection_method: {type: string}, cause: {type: string}, owner: {type: string}, tickets: {type: array, items: {type: string}}, five_whys: {type: array, items: {type: object}}, fishbone: {type: object}}}}}}, responses: {"201": {description: created, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    get: {tags: [problem], summary: "Problem search (problem:read)", operationId: problemSearch, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: status, in: query, schema: {type: string}}, {name: severity, in: query, schema: {type: string}}, {name: q, in: query, schema: {type: string}}, {name: limit, in: query, schema: {type: integer}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {problems: {type: array, items: {type: object}}, total: {type: integer}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /problems/{ref}:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [problem], summary: "Problem detail (whys, fishbone, links)", operationId: problemGet, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    patch: {tags: [problem], summary: "Update problem fields", operationId: problemUpdate, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {title: {type: string}, severity: {type: string}, detection_method: {type: string}, cause: {type: string}, change_ref: {type: string}, owner: {type: string}}}}}}, responses: {"200": {description: updated}, default: {$ref: "#/components/responses/Problem"}}}
+  /problems/{ref}/transitions:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [problem], summary: "ITIL walk (guards per state)", operationId: problemTransition, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [to], properties: {to: {type: string}, note: {type: string}}}}}}, responses: {"200": {description: transitioned}, default: {$ref: "#/components/responses/Problem"}}}
+  /problems/{ref}/whys:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [problem], summary: "Append a five-whys row", operationId: problemWhy, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {answer: {type: string}, evidence: {type: string}}}}}}, responses: {"200": {description: appended}, default: {$ref: "#/components/responses/Problem"}}}
+  /problems/{ref}/fishbone:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    put: {tags: [problem], summary: "Replace fishbone categories wholesale", operationId: problemFishbone, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {categories: {type: object}}}}}}, responses: {"200": {description: saved}, default: {$ref: "#/components/responses/Problem"}}}
+  /problems/{ref}/tickets:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [problem], summary: "Link a ticket to this problem", operationId: problemTicketLink, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [ticket], properties: {ticket: {type: string}}}}}}, responses: {"200": {description: linked}, default: {$ref: "#/components/responses/Problem"}}}
+  /problems/{ref}/tickets/{ticketRef}:
+    parameters: [{$ref: "#/components/parameters/RefParam"}, {name: ticketRef, in: path, required: true, schema: {type: string}}]
+    delete: {tags: [problem], summary: "Unlink a ticket", operationId: problemTicketUnlink, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: unlinked}, default: {$ref: "#/components/responses/Problem"}}}
+  /problems/{ref}/known-error:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    put: {tags: [problem], summary: "Attach the known-error KB article", operationId: problemKnownError, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [article], properties: {article: {type: string}}}}}}, responses: {"200": {description: attached}, default: {$ref: "#/components/responses/Problem"}}}
+
+  /incidents:
+    post: {tags: [problem], summary: "Declare major incident from a ticket", operationId: incidentDeclare, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [ticket, severity], properties: {ticket: {type: string}, severity: {type: string}, impact_statement: {type: string}, commander: {type: string}}}}}}, responses: {"201": {description: declared, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    get: {tags: [problem], summary: "Major incidents (?pir=open for those awaiting a PIR)", operationId: incidentList, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: pir, in: query, schema: {type: string, enum: ["open"]}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /incidents/{ref}:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    get: {tags: [problem], summary: "Incident detail (comms log, PIR state)", operationId: incidentGet, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /incidents/{ref}/comms:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [problem], summary: "Append comms-log entry (internal|stakeholder|public)", operationId: incidentComm, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [body], properties: {kind: {type: string, enum: [internal, stakeholder, public]}, body: {type: string}}}}}}, responses: {"201": {description: logged}, default: {$ref: "#/components/responses/Problem"}}}
+  /incidents/{ref}/resolve:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [problem], summary: "Resolve the incident (opens PIR)", operationId: incidentResolve, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: resolved}, default: {$ref: "#/components/responses/Problem"}}}
+  /incidents/{ref}/pir:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [problem], summary: "Complete the post-incident review", operationId: incidentPIR, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [notes], properties: {notes: {type: string}}}}}}, responses: {"200": {description: PIR filed}, default: {$ref: "#/components/responses/Problem"}}}
+  /incidents/{ref}/affected:
+    parameters: [{$ref: "#/components/parameters/RefParam"}]
+    post: {tags: [problem], summary: "Mark caller affected by active major incident (+1)", operationId: incidentAffected, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: subscribed}, default: {$ref: "#/components/responses/Problem"}}}
+  /portal/status:
+    get: {tags: [problem], summary: "Portal service health and active major incident banners", operationId: portalStatus, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /alerts:
+    get: {tags: [problem], summary: "Monitoring alerts", operationId: alertsList, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: status, in: query, schema: {type: string}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /alerts/ingest:
+    post: {tags: [problem], summary: "Ingest deduplicated monitoring alert", operationId: alertIngest, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [fingerprint], properties: {fingerprint: {type: string}, source: {type: string}, status: {type: string}, severity: {type: string}, title: {type: string}, description: {type: string}, ci: {type: string}, payload: {type: object}}}}}}, responses: {"200": {description: ingested}, default: {$ref: "#/components/responses/Problem"}}}
+  /alerts/webhook:
+    post: {tags: [problem], summary: "Ingest deduplicated monitoring alert (alias of /alerts/ingest)", operationId: alertWebhook, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [fingerprint], properties: {fingerprint: {type: string}, source: {type: string}, status: {type: string}, severity: {type: string}, title: {type: string}, description: {type: string}, ci: {type: string}, payload: {type: object}}}}}}, responses: {"200": {description: ingested}, default: {$ref: "#/components/responses/Problem"}}}
+  /alerts/{id}/acknowledge:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    post: {tags: [problem], summary: "Acknowledge firing monitoring alert", operationId: alertAcknowledge, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: acknowledged}, default: {$ref: "#/components/responses/Problem"}}}
+
+  /oncall/now:
+    get: {tags: [oncall], summary: "Who is on call right now, per group", operationId: oncallNow, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {groups: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /oncall/shifts:
+    get: {tags: [oncall], summary: "Roster between RFC3339 bounds", operationId: oncallList, security: [{BearerAuth: []}, {CookieAuth: []}], parameters: [{name: group, in: query, schema: {type: string}}, {name: from, in: query, schema: {type: string, format: date-time}}, {name: to, in: query, schema: {type: string, format: date-time}}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {shifts: {type: array, items: {type: object}}}}}}}, default: {$ref: "#/components/responses/Problem"}}}
+    post: {tags: [oncall], summary: "Add a shift or override", operationId: oncallCreate, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [group, user, starts_at, ends_at], properties: {group: {type: string}, user: {type: string, description: "user id or email"}, starts_at: {type: string, format: date-time}, ends_at: {type: string, format: date-time}, kind: {type: string, enum: [schedule, override]}, note: {type: string}}}}}}, responses: {"201": {description: created, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+  /oncall/shifts/{id}:
+    parameters: [{$ref: "#/components/parameters/PathId"}]
+    delete: {tags: [oncall], summary: "Delete a shift", operationId: oncallDelete, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"204": {description: deleted}, default: {$ref: "#/components/responses/Problem"}}}
+  /oncall/expand:
+    post: {tags: [oncall], summary: "Generate a weekly round-robin rota (1..26 weeks)", operationId: oncallExpand, security: [{BearerAuth: []}, {CookieAuth: []}], requestBody: {required: true, content: {application/json: {schema: {type: object, required: [group, weekday, start, hours, weeks, users], properties: {group: {type: string}, weekday: {type: string, enum: [mon, tue, wed, thu, fri, sat, sun]}, start: {type: string, description: "HH:MM, UTC"}, hours: {type: integer}, weeks: {type: integer, minimum: 1, maximum: 26}, users: {type: array, items: {type: string}}}}}}}, responses: {"200": {description: "materialized shifts", content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+
+  /reports/scorecards:
+    get: {tags: [reports], summary: "Per-group scorecards: volume, SLA, CSAT, breach counts", operationId: reportScorecards, security: [{BearerAuth: []}, {CookieAuth: []}], responses: {"200": {description: ok, content: {application/json: {schema: {type: object}}}}, default: {$ref: "#/components/responses/Problem"}}}
+
+components:
+  securitySchemes:
+    BearerAuth: {type: http, scheme: bearer, bearerFormat: opaque, description: quikticket API token (scoped)}
+    CookieAuth: {type: apiKey, in: cookie, name: qt_session, description: web session; writes also need X-CSRF-Token}
+  parameters:
+    PathId: {name: id, in: path, required: true, schema: {type: string}}
+    KeyParam: {name: key, in: path, required: true, schema: {type: string}}
+    RefParam: {name: ref, in: path, required: true, schema: {type: string}, description: number or uuid}
+    TicketRef: {name: id, in: path, required: true, schema: {type: string}, description: ticket id or number}
+  responses:
+    Problem: {description: problem, content: {application/problem+json: {schema: {$ref: "#/components/schemas/Problem"}}}}
+  schemas:
+    Problem:
+      type: object
+      properties:
+        type: {type: string}
+        title: {type: string}
+        status: {type: integer}
+        detail: {type: string}
+        code: {type: string}
+        request_id: {type: string}
+    Whoami:
+      type: object
+      properties:
+        user_id: {type: string}
+        email: {type: string}
+        name: {type: string}
+        tenant: {type: string}
+        role: {type: string}
+        via: {type: string}
+        permissions: {type: array, items: {type: string}}
+        authenticated: {type: boolean}
+    Role:
+      type: object
+      properties:
+        name: {type: string}
+        description: {type: string}
+        permissions: {type: array, items: {type: string}}
+    Token:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        prefix: {type: string}
+        scopes: {type: array, items: {type: string}}
+        created_at: {type: string, format: date-time}
+        last_used_at: {type: ["string", "null"], format: date-time}
+        expires_at: {type: ["string", "null"], format: date-time}
+    Ticket:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        number: {type: string, examples: [INC-1001]}
+        ticket_type_id: {type: string}
+        ticket_type: {type: string}
+        ticket_type_label: {type: string}
+        status: {type: string}
+        title: {type: string}
+        description: {type: string}
+        impact: {type: string}
+        urgency: {type: string}
+        priority: {type: string}
+        category: {type: string}
+        subcategory: {type: string}
+        tags: {type: array, items: {type: string}}
+        custom_fields: {type: object}
+        requester_id: {type: ["string", "null"]}
+        assignee_id: {type: ["string", "null"]}
+        assignee_name: {type: string}
+        source: {type: string}
+        due_at: {type: ["string", "null"], format: date-time}
+        resolved_at: {type: ["string", "null"], format: date-time}
+        closed_at: {type: ["string", "null"], format: date-time}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        version: {type: integer}
+    TicketDetail:
+      allOf:
+        - {$ref: "#/components/schemas/Ticket"}
+        - type: object
+          properties:
+            transitions: {type: array, items: {type: object}}
+            links: {type: array, items: {type: object}}
+            comments: {type: array, items: {type: object}}
+            attachments: {type: array, items: {type: object}}
+    Group:
+      type: object
+      properties:
+        id: {type: string}
+        key: {type: string}
+        name: {type: string}
+        description: {type: string}
+        strategy: {type: string}
+        lead_name: {type: string}
+        open_tickets: {type: integer}
+    GroupInput:
+      type: object
+      required: [key, name]
+      properties:
+        key: {type: string}
+        name: {type: string}
+        description: {type: string}
+        strategy: {type: string, enum: [round_robin, least_loaded]}
+        lead: {type: string}
+        members: {type: array, items: {type: string}}
+    RuleInput:
+      type: object
+      required: [name, actions]
+      properties:
+        name: {type: string}
+        description: {type: string}
+        sort: {type: integer}
+        is_active: {type: boolean}
+        stop_on_match: {type: boolean}
+        conditions: {type: array, items: {type: object}}
+        actions: {type: object}
+    CI:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        ci_type_id: {type: string}
+        ci_type: {type: string}
+        class: {type: string}
+        sys_id: {type: string}
+        name: {type: string}
+        description: {type: string}
+        status: {type: string}
+        use_status: {type: string}
+        criticality: {type: string}
+        attributes: {type: object}
+        location: {type: string}
+        owner_name: {type: string}
+        support_group: {type: string}
+        source: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    CIInput:
+      type: object
+      required: [name, type]
+      properties:
+        name: {type: string}
+        type: {type: string}
+        sys_id: {type: string}
+        status: {type: string}
+        use_status: {type: string}
+        criticality: {type: string}
+        description: {type: string}
+        attributes: {type: object}
+        location: {type: string}
+        support_group: {type: string}
+    Change:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        number: {type: string, examples: [CHG-1001]}
+        short_description: {type: string}
+        description: {type: string}
+        kind: {type: string, enum: [normal, standard, emergency]}
+        state: {type: string, enum: [draft, assess, schedule, approve, implement, verify, review, closed, cancelled]}
+        risk: {type: string}
+        impact: {type: string}
+        ci_name: {type: string}
+        model_name: {type: string}
+        release_name: {type: string}
+        owner_name: {type: string}
+        scheduled_start: {type: ["string", "null"], format: date-time}
+        scheduled_end: {type: ["string", "null"], format: date-time}
+        implementation_plan: {type: string}
+        backout_plan: {type: string}
+        tasks: {type: array, items: {type: object}}
+        submitted_at: {type: ["string", "null"], format: date-time}
+        created_at: {type: string, format: date-time}
+    ChangeInput:
+      type: object
+      required: [short_description]
+      properties:
+        short_description: {type: string}
+        description: {type: string}
+        kind: {type: string}
+        risk: {type: string}
+        impact: {type: string}
+        ci: {type: string}
+        model: {type: string}
+        release: {type: string}
+        owner: {type: string}
+        scheduled_start: {type: string, format: date-time}
+        scheduled_end: {type: string, format: date-time}
+        implementation_plan: {type: string}
+        backout_plan: {type: string}
+        tasks: {type: array, items: {type: object}}
+    ApprovalRequest:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        entity_type: {type: string, enum: [change, catalog_order]}
+        entity_id: {type: string}
+        subject: {type: string}
+        mode: {type: string}
+        state: {type: string}
+        requested_by: {type: string}
+        created_at: {type: string, format: date-time}
+        decided_at: {type: ["string", "null"], format: date-time}
+        steps: {type: array, items: {type: object}}
+    CatalogItem:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        category_name: {type: string}
+        description: {type: string}
+        icon: {type: string}
+        form_schema: {type: object}
+        price_cents: {type: integer}
+        cost_center: {type: string}
+        entitlements: {type: array, items: {type: object}}
+        fulfillment: {type: array, items: {type: object}}
+        generates: {type: string}
+        generate_config: {type: object}
+        approval_required: {type: boolean}
+        is_active: {type: boolean}
+        entitled: {type: boolean}
+    CatalogOrder:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        number: {type: string, examples: [ORD-1001]}
+        requester_id: {type: string}
+        requester_name: {type: string}
+        state: {type: string, enum: [pending_approval, fulfillment, fulfilled, rejected, cancelled]}
+        reason: {type: string}
+        cost_cents: {type: integer}
+        request_ticket_number: {type: string, examples: [REQ-1001]}
+        approved_at: {type: ["string", "null"], format: date-time}
+        fulfilled_at: {type: ["string", "null"], format: date-time}
+        created_at: {type: string, format: date-time}
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              item_name: {type: string}
+              quantity: {type: integer}
+              form_data: {type: object}
+              state: {type: string}
+              tasks: {type: ["array", "null"], items: {type: object, properties: {desc: {type: string}, done: {type: boolean}}}}
+    KBSpace:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        description: {type: string}
+        is_private: {type: boolean}
+        article_count: {type: integer}
+    KBArticle:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        space_id: {type: string}
+        space_name: {type: string}
+        number: {type: string, examples: [KB-1001]}
+        slug: {type: string}
+        title: {type: string}
+        body: {type: string}
+        state: {type: string, enum: [draft, in_review, approved, published, archived]}
+        version: {type: integer}
+        author: {type: string}
+        published_at: {type: ["string", "null"], format: date-time}
+        review_due: {type: ["string", "null"]}
+        views: {type: integer}
+        helpful_yes: {type: integer}
+        helpful_no: {type: integer}
+        ci_ids: {type: array, items: {type: string}}
+        ticket_types: {type: array, items: {type: string}}
+        updated_at: {type: string, format: date-time}
+    KBArticleInput:
+      type: object
+      properties:
+        space: {type: string}
+        title: {type: string}
+        body: {type: string}
+        cis: {type: array, items: {type: string}}
+        ticket_types: {type: array, items: {type: string}}
+        review_due: {type: string}
+        change_note: {type: string}
+    DiscoveryInventory:
+      type: object
+      required: [source, items]
+      properties:
+        source: {type: string}
+        items:
+          type: array
+          items:
+            type: object
+            required: [name, type]
+            properties:
+              sys_id: {type: string}
+              name: {type: string}
+              type: {type: string}
+              class: {type: string}
+              attributes: {type: object}
+    TicketRating:
+      type: object
+      properties:
+        id: {type: string}
+        rater_id: {type: string}
+        rater_name: {type: string}
+        score: {type: integer, minimum: 1, maximum: 5}
+        comment: {type: string}
+        created_at: {type: string, format: date-time}
+    RatingInput:
+      type: object
+      required: [score]
+      properties:
+        score: {type: integer, minimum: 1, maximum: 5}
+        comment: {type: string}
+    RatingView:
+      type: object
+      properties:
+        your: {oneOf: [{$ref: "#/components/schemas/TicketRating"}, {type: "null"}]}
+        average: {type: number}
+        count: {type: integer}
+    AuditEntry:
+      type: object
+      properties:
+        id: {type: string}
+        seq: {type: integer, format: int64}
+        occurred_at: {type: string, format: date-time}
+        actor_id: {type: string}
+        actor_name: {type: string}
+        action: {type: string}
+        entity: {type: string}
+        entity_id: {type: string}
+        summary: {type: string}
+        detail: {type: object}
+        prev_hash: {type: string}
+        row_hash: {type: string}
+    AuditVerifyReport:
+      type: object
+      properties:
+        valid: {type: boolean}
+        rows_checked: {type: integer, format: int64}
+        head_seq: {type: integer, format: int64}
+        head_hash: {type: string}
+        anchor: {type: string}
+        purged_rows: {type: integer, format: int64}
+        first_bad_seq: {type: integer, format: int64}
+        first_bad_id: {type: string}
+        reason: {type: string}
+    FeatureFlag:
+      type: object
+      description: "One registry flag merged with the tenant's override, if any."
+      properties:
+        key: {type: string}
+        description: {type: string}
+        default: {type: boolean}
+        enabled: {type: boolean}
+        overridden: {type: boolean}
+        gate_route: {type: string}
+    SavedView:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        owner_id: {type: string, format: uuid}
+        name: {type: string}
+        domain: {type: string}
+        query_params: {type: object}
+        columns: {type: array, items: {type: string}}
+        view_mode: {type: string}
+        is_shared: {type: boolean}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    ImportReport:
+      type: object
+      description: "Per-row verdicts from a bulk CSV import (users or tickets)."
+      properties:
+        dry_run: {type: boolean}
+        total: {type: integer}
+        would_do: {type: integer}
+        did: {type: integer}
+        skipped: {type: integer}
+        failed: {type: integer}
+        rows:
+          type: array
+          items:
+            type: object
+            properties:
+              line: {type: integer}
+              key: {type: string}
+              status: {type: string, description: "invited | created | skipped | failed | would_invite | would_create"}
+              detail: {type: string}
+        note: {type: string}
+    ReportSummary:
+      type: object
+      properties:
+        window_days: {type: integer}
+        from: {type: string, format: date-time}
+        to: {type: string, format: date-time}
+        tickets:
+          type: object
+          properties:
+            created: {type: integer}
+            resolved: {type: integer}
+            avg_first_response_minutes: {type: number}
+            backlog: {type: integer}
+        backlog_by_priority: {type: object, additionalProperties: {type: integer}}
+        sla:
+          type: object
+          properties:
+            attained: {type: integer}
+            breached: {type: integer}
+            attainment_pct: {type: number}
+        changes:
+          type: object
+          properties:
+            closed: {type: integer}
+            cancelled: {type: integer}
+            success_pct: {type: number}
+        csat:
+          type: object
+          properties:
+            average: {type: number}
+            count: {type: integer}
+            distribution: {type: array, items: {type: integer}}

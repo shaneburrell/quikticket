@@ -1,0 +1,196 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  go-lint-and-vuln:
+    name: Go Lint, Vet, Vuln & OpenAPI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.3"
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Check formatting (gofmt)
+        run: test -z "$(gofmt -l .)"
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: latest
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: Validate OpenAPI 3.1 specification
+        run: npx -y -p @seriousme/openapi-schema-validator validate-api internal/openapi/openapi.yaml
+
+      - name: Lint Helm chart
+        run: |
+          helm lint charts/quikticket
+          helm lint charts/quikticket -f charts/quikticket/values-staging.yaml
+          helm lint charts/quikticket -f charts/quikticket/values-prod.yaml
+          helm lint charts/quikticket -f charts/quikticket/values-ephemeral.yaml
+
+  go-test:
+    name: Go Test Suite (Postgres 18 + pgvector)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.2-pg18
+        env:
+          POSTGRES_USER: quikticket
+          POSTGRES_PASSWORD: quikticket
+          POSTGRES_DB: quikticket
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U quikticket -d quikticket"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      QUIK_DATABASE_URL: postgres://quikticket:quikticket@localhost:5432/quikticket?sslmode=disable
+      QUIK_ENV: test
+      QUIK_SESSION_SECRET: ci-test-session-secret-0123456789abcdef
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.3"
+          cache: true
+
+      - name: Build binary & seed test database
+        run: |
+          go build -o bin/quikticket ./cmd/quikticket
+          ./bin/quikticket migrate up
+          ./bin/quikticket seed
+
+      - name: Run Go tests with race detector
+        run: go test -race -p 1 ./...
+
+  web-check:
+    name: SvelteKit Typecheck & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run svelte-check
+        run: npm run check
+
+      - name: Build production bundle
+        run: npm run build
+
+  e2e:
+    name: Smoke & Playwright E2E (Chromium + Firefox)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Start Docker Compose stack
+        run: |
+          docker compose up -d --build
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:8090/readyz >/dev/null 2>&1 && curl -fsS http://localhost:3000/login >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://localhost:8090/readyz
+          curl -fsS http://localhost:3000/login >/dev/null
+
+      - name: Run smoke suite
+        run: API=http://localhost:8090 WEB=http://localhost:3000 bash scripts/smoke.sh
+
+      - name: Install Playwright browsers & run E2E suite
+        working-directory: web
+        env:
+          E2E_BASE_URL: http://localhost:3000
+          E2E_API_URL: http://localhost:8090
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium firefox
+          npx playwright test
+
+      - name: Tear down Compose stack
+        if: always()
+        run: docker compose down -v --remove-orphans
+
+  release-images:
+    name: Publish Release Images to GHCR
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [go-lint-and-vuln, go-test, web-check, e2e]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push API/worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            COMMIT=${{ github.sha }}
+          tags: |
+            ghcr.io/${{ github.repository }}/api:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}/api:latest
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,scope=api,mode=max
+
+      - name: Build and push Web image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./web
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}/web:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}/web:latest
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,scope=web,mode=max

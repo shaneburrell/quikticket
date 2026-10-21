@@ -1,0 +1,72 @@
+{{- if .Values.ephemeral.ttl.enabled }}
+{{- /* Ephemeral namespaces carry a shelf life: scripts/ephemeral.sh stamps
+  the namespace with qt.io/expire-at=<RFC3339>; this CronJob reads its own
+  namespace and self-destructs (and with it everything: helm release, CNPG
+  cluster, PVCs) when the deadline passes. The RBAC is a single
+  namespace-delete permission bound to a dedicated SA, so the TTL mechanism
+  is the only thing that can erase a PR environment. */}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "quikticket.fullname" . }}-ttl
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "ttl") | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "quikticket.fullname" . }}-ttl-deleter
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "ttl") | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "quikticket.fullname" . }}-ttl-deleter
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "ttl") | nindent 4 }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ include "quikticket.fullname" . }}-ttl-deleter}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "quikticket.fullname" . }}-ttl
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "quikticket.fullname" . }}-ttl
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "ttl") | nindent 4 }}
+spec:
+  schedule: {{ .Values.ephemeral.ttl.schedule | quote }}
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            {{- include "quikticket.componentLabels" (dict "root" $ "component" "ttl") | nindent 12 }}
+        spec:
+          serviceAccountName: {{ include "quikticket.fullname" . }}-ttl
+          restartPolicy: Never
+          containers:
+            - name: ttl
+              image: {{ .Values.ephemeral.ttl.image }}
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -e
+                  exp=$(kubectl get ns {{ .Release.Namespace }} -o jsonpath='{.metadata.annotations.qt\.io/expire-at}')
+                  [ -z "$exp" ] && exit 0
+                  if [ "$(date -u +%s)" -ge "$(date -u -d "$exp" +%s)" ]; then
+                    echo "expiring at $exp — deleting namespace"
+                    kubectl delete ns {{ .Release.Namespace }}
+                  fi
+          securityContext:
+            runAsNonRoot: false
+{{- end }}
