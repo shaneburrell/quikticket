@@ -8,7 +8,8 @@ working in this repo. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
 
 AI-first ITSM platform. Go 1.27 API + MCP server + worker
 in one binary, PostgreSQL 18 + pgvector, SvelteKit 3 frontend. Local dev is Docker
-Compose; production is Kubernetes namespaces (prod/staging/ephemeral per-PR).
+Compose; production is Kubernetes namespaces (prod/staging). Per-PR ephemeral
+namespaces are manual (`scripts/ephemeral.sh`); CI does not create them.
 
 ## Commands
 

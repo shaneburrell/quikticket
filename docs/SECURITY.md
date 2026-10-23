@@ -127,10 +127,15 @@ refused at the decode boundary (400) because Postgres cannot store them.
 
 ## Supply chain & runtime
 
-- `govulncheck ./...` gates CI (reachable-vuln aware, not a version nag) and
-  trivy image scans gate builds (CRITICAL blocks, HIGH reported);
-  Go/npm dependency pins are latest-stable only — **no -beta/-rc ever shipped**
-  in this codebase.
+- `govulncheck ./...` gates every CI run (reachable-vuln aware, not a version
+  nag). Trivy image scans run on pushes to `main` and on `v*` tags: CRITICAL
+  fails the image job, HIGH is reported and does not fail it. `npm audit
+  --audit-level=high` fails the web job on high and critical. The image job
+  also attaches a buildx SBOM and provenance, and signs with cosign when
+  `COSIGN_PRIVATE_KEY` is configured (the step skips with a message when the
+  secret is absent, so a fork without it still passes). `packages:write` is
+  limited to that image job. Go/npm dependency pins are latest-stable only —
+  **no -beta/-rc ever shipped** in this codebase.
 - Containers are distroless (no shell, no package manager); images run
   non-root; runtime DB role has no DDL rights — migrations run as a separate
   role, and migrations are reversible with a tested down-staircase.

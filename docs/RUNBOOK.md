@@ -63,23 +63,23 @@ forgotten WHERE returns zero rows). To make the whole app live under them:
 
 ## Backups
 
+Production backups are CloudNativePG Barman, configured on the chart
+(`postgres.cnpg.backup`, ScheduledBackup). That is the path to restore.
+`scripts/backup.sh` is the compose/local dump only — do not cron it as the
+primary for Kubernetes.
+
 ```sh
-scripts/backup.sh [outdir]     # default ./backups; keeps the newest 14 dumps
+scripts/backup.sh [outdir]     # compose only; default ./backups; keeps the newest 14 dumps
 ```
 
 `pg_dump -Fc --no-owner` (custom format: parallel + selective restore), with a
 `sha256sum` sidecar and a restore-TOC sanity read immediately after each dump.
-For cron:
 
-```cron
-15 3 * * * cd /srv/quikticket && scripts/backup.sh /srv/backup/quikticket >> /var/log/qt-backup.log 2>&1
-```
-
-Kubernetes: run the same dump as a CronJob mounting a PVC, or push straight
-to object storage (`pg_dump … | aws s3 cp - s3://backups/qt-$DATE.dump`).
-For point-in-time recovery (anything beyond nightly), archive WALs — WAL-G
-(`wal-g wal-push`) against S3 is the intended path; Postgres-side, set
-`archive_mode=on` and point `archive_command` at WAL-G.
+Kubernetes restore is CNPG point-in-time recovery from the barman object
+store (`bootstrap.recovery` / `recoverAt`). See docs/DEPLOY_K8S.md. Attachment
+objects are not in that backup: they live in the S3 bucket and come back from
+the bucket's own versioning or replication. A database PITR without them
+leaves attachment links dangling.
 
 ## Restore drill
 
