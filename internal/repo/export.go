@@ -59,6 +59,8 @@ var tenantExportExclusions = map[string]string{
 	"audit_chain":             "tamper-evident audit chain head",
 	"audit_purges":            "tamper-evident audit purge receipts",
 	"ai_embeddings":           "derived vectors can be regenerated from source content",
+	"ai_embed_failures":       "operational embed retry state; regenerated when the source changes",
+	"ticket_reply_tokens":     "inbound reply capability; minted again on the next outbound notice",
 	"catalog_counters":        "internal sequence allocator",
 	"change_counters":         "internal sequence allocator",
 	"kb_counters":             "internal sequence allocator",

@@ -32,6 +32,7 @@ func TestSeenAfterIngest(t *testing.T) {
 		{"ticket created or deliberate no-op", nil, true},
 		{"poison failure committed", fmt.Errorf("emailin: no sender: %w", errFailureRecorded), true},
 		{"store write failed", errors.New("emailin: ledger insert: connection refused"), false},
+		{"invalid utf-8 stays unseen", errInvalidUTF8, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

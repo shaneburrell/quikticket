@@ -37,6 +37,7 @@ type fakeProv struct {
 	chatReply string
 	chatErr   error
 	prompts   []string // every Chat call's user prompt
+	dims      int      // 0 means the column width (1536)
 }
 
 func (p *fakeProv) Embed(_ context.Context, texts []string) ([][]float32, error) {
@@ -47,7 +48,11 @@ func (p *fakeProv) Embed(_ context.Context, texts []string) ([][]float32, error)
 		h := fnv.New64a()
 		_, _ = h.Write([]byte(s))
 		seed := h.Sum64()
-		v := make([]float32, 1536) // column is vector(1536)
+		n := p.dims
+		if n == 0 {
+			n = 1536
+		}
+		v := make([]float32, n)
 		for j := range v {
 			v[j] = float32(seed%997) / 997
 			seed = seed*6364136223846793005 + 1442695040888963407
@@ -526,5 +531,31 @@ func TestTriageHidesCIsWithoutCMDBRead(t *testing.T) {
 	}
 	if len(e.prov.prompts) == 0 || !strings.Contains(e.prov.prompts[0], "vpn-concentrator-east") {
 		t.Fatalf("agent prompt should carry CI vocabulary: %v", e.prov.prompts)
+	}
+}
+
+func TestEmbedRejectsWrongDimension(t *testing.T) {
+	e := newProvEnv(t)
+	e.ticket("incident", "short vector", "this ticket must not be stored")
+	e.prov.dims = 3
+	nt, na, err := e.svc.embedTenant(context.Background(), e.tenantID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nt != 0 || na != 0 {
+		t.Fatalf("stored %d/%d embeddings for a short vector", nt, na)
+	}
+	if got := e.countRows(`SELECT count(*) FROM ai_embeddings WHERE tenant_id = $1`, e.tenantID); got != 0 {
+		t.Fatalf("embeddings stored: %d", got)
+	}
+	if got := e.countRows(`SELECT count(*) FROM ai_embed_failures WHERE tenant_id = $1`, e.tenantID); got != 1 {
+		t.Fatalf("failure rows: %d", got)
+	}
+	calls := len(e.prov.batches)
+	if _, _, err := e.svc.embedTenant(context.Background(), e.tenantID, 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.prov.batches) != calls {
+		t.Fatalf("failed ticket was embedded again: batches %d -> %d", calls, len(e.prov.batches))
 	}
 }

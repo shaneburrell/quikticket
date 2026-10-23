@@ -2,12 +2,17 @@ package notify
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/shaneburrell/quikticket/internal/repo"
 )
 
 func TestSendDeadlineBoundsStalledRelay(t *testing.T) {
@@ -120,7 +125,7 @@ func TestSendPlainWhenSTARTTLSAbsent(t *testing.T) {
 		got <- transcript{data, cmds}
 	}()
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	m := &Mailer{host: "127.0.0.1", port: port, from: "qt@example.test", timeout: 2 * time.Second}
+	m := &Mailer{host: "127.0.0.1", port: port, from: "qt@example.test", timeout: 2 * time.Second, allowPlain: true}
 	if err := m.Send("user@example.test", "Printer down", "second floor"); err != nil {
 		t.Fatalf("plaintext SMTP: %v", err)
 	}
@@ -137,6 +142,34 @@ func TestSendPlainWhenSTARTTLSAbsent(t *testing.T) {
 	}
 }
 
+func TestSendRefusesCleartextWhenSTARTTLSAbsent(t *testing.T) {
+	ln := listenLocal(t)
+	type transcript struct{ data, cmds string }
+	got := make(chan transcript, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		data, cmds := readPlainSMTP(c)
+		got <- transcript{data, cmds}
+	}()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	m := &Mailer{host: "127.0.0.1", port: port, from: "qt@example.test", timeout: 2 * time.Second}
+	err := m.Send("user@example.test", "reset link", "https://example.test/reset")
+	if err == nil || !strings.Contains(err.Error(), "cleartext") {
+		t.Fatalf("plaintext SMTP err = %v, want cleartext refusal", err)
+	}
+	select {
+	case msg := <-got:
+		if strings.Contains(strings.ToUpper(msg.cmds), "DATA") || msg.data != "" {
+			t.Fatalf("cleartext relay received a message:\n%s\n%s", msg.cmds, msg.data)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay never finished the SMTP dialogue")
+	}
+}
+
 func TestBuildMessageStripsSubjectNewlines(t *testing.T) {
 	msg := buildMessage("qt@example.test", "user@example.test", "Safe\r\nBcc: attacker@example.test", "body")
 	if strings.Contains(msg, "\r\nBcc:") || strings.Contains(msg, "\nBcc:") {
@@ -144,6 +177,54 @@ func TestBuildMessageStripsSubjectNewlines(t *testing.T) {
 	}
 	if !strings.Contains(msg, "Subject: Safe  Bcc: attacker@example.test\r\n") {
 		t.Fatalf("sanitized subject missing from message:\n%s", msg)
+	}
+}
+
+func TestBuildMessageRFC2047AndRequiredHeaders(t *testing.T) {
+	msg := buildMessage("qt@example.test", "user@example.test", "café", "body")
+	for _, want := range []string{
+		"Subject: =?utf-8?b?",
+		"MIME-Version: 1.0\r\n",
+		"Date: ",
+		"Message-ID: <",
+		"List-Unsubscribe: <mailto:user@example.test>\r\n",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("message missing %q:\n%s", want, msg)
+		}
+	}
+}
+
+func TestEHLONameAvoidsLocalhost(t *testing.T) {
+	m := &Mailer{from: "qt@example.test"}
+	if got := m.ehloName(); got == "localhost" || got == "" {
+		t.Fatalf("ehlo %q", got)
+	}
+	m.ehlo = "mail.quikticket.dev"
+	if m.ehloName() != "mail.quikticket.dev" {
+		t.Fatalf("ehlo %q", m.ehloName())
+	}
+	m.ehlo = "localhost"
+	if m.ehloName() == "localhost" {
+		t.Fatal("localhost ehlo was kept")
+	}
+}
+
+func TestWebhookPostSetsIdempotencyKey(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Idempotency-Key")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	code, err := NewWebhookSender(true).Post(context.Background(), repo.WebhookDelivery{
+		ID: "deliv-1", URL: srv.URL, EventType: "ticket.deleted", Payload: []byte(`{"number":"INC-1"}`),
+	})
+	if err != nil || code != http.StatusNoContent {
+		t.Fatalf("post: %v status %d", err, code)
+	}
+	if got != "deliv-1" {
+		t.Fatalf("Idempotency-Key %q", got)
 	}
 }
 

@@ -731,6 +731,72 @@ func TestClaimDeliveryLeaseIsSingleFlight(t *testing.T) {
 	}
 }
 
+func TestDeletedTicketWebhookUsesPayload(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	var endpointID string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO webhook_endpoints (tenant_id, name, url, events)
+		VALUES ($1, $2, 'https://example.test/deleted', ARRAY['ticket.deleted'])
+		RETURNING id::text`, e.tenantID, "deleted-"+uuid.NewString()[:8]).Scan(&endpointID); err != nil {
+		t.Fatal(err)
+	}
+	ev := repo.ClaimedEvent{
+		ID: uuid.NewString(), TenantID: e.tenantID, AggregateID: uuid.NewString(),
+		EventType: "ticket.deleted", Payload: json.RawMessage(`{"number":"INC-404","title":"gone"}`),
+	}
+	if err := db.RunInTx(ctx, e.pool, func(q db.Querier) error {
+		return e.consumer.fanout(ctx, q, ev)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var payload string
+	if err := e.pool.QueryRow(ctx, `
+		SELECT payload::text FROM webhook_deliveries
+		WHERE endpoint_id = $1::uuid AND event_type = 'ticket.deleted'`, endpointID).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(payload, "INC-404") {
+		t.Fatalf("deleted webhook payload %s", payload)
+	}
+}
+
+func TestInactiveEndpointIsNotClaimed(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	var endpointID, hookID string
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO webhook_endpoints (tenant_id, name, url, is_active)
+		VALUES ($1, $2, 'https://example.test/dead', false)
+		RETURNING id::text`, e.tenantID, "dead-"+uuid.NewString()[:8]).Scan(&endpointID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.pool.QueryRow(ctx, `
+		INSERT INTO webhook_deliveries (tenant_id, endpoint_id, event_type, payload, next_attempt_at)
+		VALUES ($1, $2::uuid, 'ticket.deleted', '{"number":"INC-1"}', '-infinity')
+		RETURNING id::text`, e.tenantID, endpointID).Scan(&hookID); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 8; i++ {
+		batch, err := repo.NewNotify(e.pool).ClaimWebhooks(ctx, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range batch {
+			if h.ID == hookID {
+				t.Fatal("inactive endpoint delivery was claimed")
+			}
+		}
+	}
+	var attempts int
+	if err := e.pool.QueryRow(ctx, `SELECT attempts FROM webhook_deliveries WHERE id = $1::uuid`, hookID).Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 0 {
+		t.Fatalf("inactive delivery attempts=%d", attempts)
+	}
+}
+
 // Webhook endpoint deletes must answer not-found for junk ids too — the
 // endpoint repo used to answer the driver's 22P02 for non-UUID refs.
 func TestJunkIDWebhookDeleteIsNotFound(t *testing.T) {

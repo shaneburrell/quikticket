@@ -56,6 +56,7 @@ type Delivery struct {
 	Link           string
 	Kind           string
 	CreatedAt      time.Time
+	TenantID       string
 }
 
 // WebhookEndpoint is an outbound integration URL with its HMAC secret.
@@ -330,6 +331,18 @@ func (r *Notify) TenantName(ctx context.Context, tenantID string) string {
 	return name
 }
 
+// TenantTimezone returns the tenant's stored IANA zone. ok is false when the
+// tenant is missing. An empty stored value is reported as not ok so callers
+// can say they fell back to UTC.
+func (r *Notify) TenantTimezone(ctx context.Context, tenantID string) (string, bool) {
+	var tz string
+	err := r.Q.QueryRow(ctx, `SELECT timezone FROM tenants WHERE id = $1::uuid`, tenantID).Scan(&tz)
+	if err != nil || strings.TrimSpace(tz) == "" {
+		return "", false
+	}
+	return tz, true
+}
+
 // ---------------------------------------------------------------------------
 // Email deliveries
 // ---------------------------------------------------------------------------
@@ -381,7 +394,7 @@ func (r *Notify) ClaimEmails(ctx context.Context, limit int) ([]Delivery, error)
 		    next_attempt_at = `+claimLeaseSQL("d.attempts")+`
 		FROM picked WHERE d.id = picked.id
 		RETURNING d.id, coalesce(d.notification_id::text, ''), coalesce(d.user_id::text, ''), d.channel, d.target, d.attempts,
-		          d.title, d.body, d.link, d.kind, d.created_at
+		          d.title, d.body, d.link, d.kind, d.created_at, d.tenant_id::text
 		`, limit)
 	if err != nil {
 		return nil, err
@@ -391,7 +404,7 @@ func (r *Notify) ClaimEmails(ctx context.Context, limit int) ([]Delivery, error)
 	for rows.Next() {
 		var d Delivery
 		if err := rows.Scan(&d.ID, &d.NotificationID, &d.UserID, &d.Channel, &d.Target,
-			&d.Attempts, &d.Title, &d.Body, &d.Link, &d.Kind, &d.CreatedAt); err != nil {
+			&d.Attempts, &d.Title, &d.Body, &d.Link, &d.Kind, &d.CreatedAt, &d.TenantID); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -548,9 +561,10 @@ func (r *Notify) ClaimWebhooks(ctx context.Context, limit int) ([]WebhookDeliver
 	rows, err := r.Q.Query(ctx, `
 		WITH picked AS (
 			SELECT w.id FROM webhook_deliveries w
-			WHERE w.status = 'pending' AND w.next_attempt_at <= clock_timestamp()
+			JOIN webhook_endpoints e ON e.id = w.endpoint_id AND e.is_active
+			WHERE w.status = 'pending' AND w.next_attempt_at <= clock_timestamp() + interval '2 seconds'
 			ORDER BY w.next_attempt_at
-			FOR UPDATE SKIP LOCKED
+			FOR UPDATE OF w SKIP LOCKED
 			LIMIT $1
 		),
 		bumped AS (
@@ -561,7 +575,7 @@ func (r *Notify) ClaimWebhooks(ctx context.Context, limit int) ([]WebhookDeliver
 			RETURNING w.id, w.endpoint_id, w.event_type, w.payload, w.attempts
 		)
 		SELECT b.id, b.endpoint_id, e.url, e.secret, b.event_type, b.payload, b.attempts
-		FROM bumped b JOIN webhook_endpoints e ON e.id = b.endpoint_id`, limit)
+		FROM bumped b JOIN webhook_endpoints e ON e.id = b.endpoint_id AND e.is_active`, limit)
 	if err != nil {
 		return nil, err
 	}

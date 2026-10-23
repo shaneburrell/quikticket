@@ -37,11 +37,13 @@ func TestPollOnceAgainstLiveIMAPServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	probe := "imap-probe." + e.suffix + "@example.test"
+	e.seedMember(probe, "Probe", "requester")
 	for _, raw := range []string{
-		"From:imap-probe." + e.suffix + "@example.test\r\n" +
+		trustedAuth + "From:" + probe + "\r\n" +
 			"Message-Id: <probe1." + e.suffix + "@example.test>\r\n" +
 			"Subject: =?UTF-8?Q?Printer=20on=20fire?=\r\n\r\nsecond floor, send help\r\n",
-		"From:imap-probe." + e.suffix + "@example.test\r\n" +
+		trustedAuth + "From:" + probe + "\r\n" +
 			"Message-Id: <probe2." + e.suffix + "@example.test>\r\n" +
 			"Subject: follow-up\r\n\r\nstill on fire\r\n",
 	} {
@@ -68,6 +70,7 @@ func TestPollOnceAgainstLiveIMAPServer(t *testing.T) {
 	var port int
 	fmt.Sscanf(portStr, "%d", &port)
 	cfg := e.svc.cfg
+	cfg.Env = "dev"
 	cfg.EmailIn.Enabled, cfg.EmailIn.Host, cfg.EmailIn.Port, cfg.EmailIn.TLS = true, host, port, false
 	cfg.EmailIn.User, cfg.EmailIn.Password = "username", "password"
 	cfg.EmailIn.Mailbox, cfg.EmailIn.Tenant, cfg.EmailIn.PollEvery = "INBOX", "ei"+e.suffix, 0
@@ -137,8 +140,10 @@ func TestPollOnceSeenFollowsDurableOutcome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	okSender := "imap-ok." + e.suffix + "@example.test"
+	e.seedMember(okSender, "OK", "requester")
 	msgs := []string{
-		"From: imap-ok." + e.suffix + "@example.test\r\n" +
+		trustedAuth + "From: " + okSender + "\r\n" +
 			"Message-Id: <ok." + e.suffix + "@example.test>\r\n" +
 			"Subject: real request\r\n\r\nplease help\r\n",
 		"From: imap-ooo." + e.suffix + "@example.test\r\n" +
@@ -163,6 +168,7 @@ func TestPollOnceSeenFollowsDurableOutcome(t *testing.T) {
 	var port int
 	fmt.Sscanf(portStr, "%d", &port)
 	cfg := e.svc.cfg
+	cfg.Env = "dev"
 	cfg.EmailIn.Enabled, cfg.EmailIn.Host, cfg.EmailIn.Port, cfg.EmailIn.TLS = true, host, port, false
 	cfg.EmailIn.User, cfg.EmailIn.Password = "username", "password"
 	cfg.EmailIn.Mailbox, cfg.EmailIn.Tenant, cfg.EmailIn.PollEvery = "INBOX", "ei"+e.suffix, 0
@@ -265,4 +271,81 @@ func unseenBodies(t *testing.T, addr string) []string {
 		t.Fatal(err)
 	}
 	return bodies
+}
+
+func TestPollOnceRejectsPlaintextOutsideDev(t *testing.T) {
+	e := newEnv(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan struct{}, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		accepted <- struct{}{}
+		c.Close()
+	}()
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	var port int
+	fmt.Sscanf(portStr, "%d", &port)
+	cfg := e.svc.cfg
+	cfg.Env = "prod"
+	cfg.EmailIn.Enabled = true
+	cfg.EmailIn.Host, cfg.EmailIn.Port, cfg.EmailIn.TLS, cfg.EmailIn.StartTLS = host, port, false, false
+	cfg.EmailIn.User, cfg.EmailIn.Password = "username", "password"
+	cfg.EmailIn.Tenant = "ei" + e.suffix
+	cfg.EmailIn.PollEvery = 0
+	err = e.svc.PollOnce(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "plaintext") {
+		t.Fatalf("PollOnce err = %v, want plaintext refusal", err)
+	}
+	select {
+	case <-accepted:
+		t.Fatal("plaintext IMAP was dialed")
+	default:
+	}
+}
+
+func TestPollOnceLeavesInvalidUTF8Unseen(t *testing.T) {
+	e := newEnv(t)
+	mem := memory.New()
+	user, err := mem.Login(nil, "username", "password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mbox, err := user.GetMailbox("INBOX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := "From: badbody." + e.suffix + "@example.test\r\n" +
+		"Message-Id: <badbody." + e.suffix + "@example.test>\r\n" +
+		"Subject: broken charset\r\n" +
+		"Content-Type: text/plain; charset=utf-8\r\n\r\n" +
+		"caf\xff\r\n"
+	if err := mbox.CreateMessage(nil, time.Time{}, bytes.NewReader([]byte(raw))); err != nil {
+		t.Fatal(err)
+	}
+	ln, _ := serveIMAP(t, mem)
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	var port int
+	fmt.Sscanf(portStr, "%d", &port)
+	cfg := e.svc.cfg
+	cfg.Env = "dev"
+	cfg.EmailIn.Enabled, cfg.EmailIn.Host, cfg.EmailIn.Port, cfg.EmailIn.TLS = true, host, port, false
+	cfg.EmailIn.User, cfg.EmailIn.Password = "username", "password"
+	cfg.EmailIn.Mailbox, cfg.EmailIn.Tenant, cfg.EmailIn.PollEvery = "INBOX", "ei"+e.suffix, 0
+	if err := e.svc.PollOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e.ticketCount() != 0 {
+		t.Fatalf("invalid UTF-8 created %d tickets", e.ticketCount())
+	}
+	unseen := unseenBodies(t, ln.Addr().String())
+	if len(unseen) != 1 || !strings.Contains(unseen[0], "broken charset") {
+		t.Fatalf("unseen = %q, want the invalid UTF-8 message still unseen", unseen)
+	}
 }

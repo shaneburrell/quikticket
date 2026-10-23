@@ -10,19 +10,24 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	imap "github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/shaneburrell/quikticket/internal/authz"
+	"github.com/shaneburrell/quikticket/internal/clock"
 	"github.com/shaneburrell/quikticket/internal/config"
 	"github.com/shaneburrell/quikticket/internal/db"
 	"github.com/shaneburrell/quikticket/internal/notify"
@@ -33,8 +38,18 @@ import (
 
 const (
 	maxPerSweep  = 50
-	maxBodyChars = 50000
+	maxBodyRunes = 50000
+	maxRawBytes  = 8 << 20
+	imapTimeout  = 20 * time.Second
 )
+
+// errInvalidUTF8 means the message decoded to text that is still not UTF-8.
+// The poller must leave it Unseen so the bytes are not silently dropped.
+var errInvalidUTF8 = errors.New("emailin: invalid utf-8")
+
+// errMessageTooLarge is a durable rejection: the ledger records it and the
+// poller may mark the message Seen.
+var errMessageTooLarge = errors.New("emailin: message exceeds size limit")
 
 // Service is one mailbox's gateway. PollOnce is safe to call from the worker
 // leadership loop on every tick; it self-throttles to cfg.EmailIn.PollEvery.
@@ -44,6 +59,13 @@ type Service struct {
 	logger  *slog.Logger
 	tickets *tickets.Service
 	last    time.Time
+	clk     clock.Clock
+
+	// cmdTimeout overrides the IMAP dial and command deadline in tests.
+	cmdTimeout time.Duration
+
+	provMu   sync.Mutex
+	provHits map[string][]time.Time
 
 	// afterClaim is a test seam for the crash window between claiming a
 	// Message-ID and creating its ticket. Production leaves it nil.
@@ -53,7 +75,21 @@ type Service struct {
 // New wires the gateway; tickets is the same service REST and MCP use, so an
 // e-mailed ticket obeys identical routing, rules and authz.
 func New(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger, ticketSvc *tickets.Service) *Service {
-	return &Service{cfg: cfg, pool: pool, logger: logger, tickets: ticketSvc}
+	return &Service{cfg: cfg, pool: pool, logger: logger, tickets: ticketSvc, clk: clock.Real{}, provHits: map[string][]time.Time{}}
+}
+
+func (s *Service) now() time.Time {
+	if s.clk == nil {
+		return time.Now().UTC()
+	}
+	return s.clk.Now()
+}
+
+func (s *Service) commandTimeout() time.Duration {
+	if s.cmdTimeout > 0 {
+		return s.cmdTimeout
+	}
+	return imapTimeout
 }
 
 func (s *Service) repo() *repo.EmailInRoutes { return repo.NewEmailIn(s.pool) }
@@ -65,13 +101,16 @@ func (s *Service) PollOnce(ctx context.Context) error {
 	if !e.Enabled {
 		return nil
 	}
-	if time.Since(s.last) < e.PollEvery {
+	if s.now().Sub(s.last) < e.PollEvery {
 		return nil
 	}
-	s.last = time.Now()
+	s.last = s.now()
 	if e.Host == "" || e.User == "" || e.Password == "" {
 		s.logger.Warn("emailin: enabled but host/user/password missing; skipping")
 		return nil
+	}
+	if err := rejectPlainIMAP(s.cfg.Env, e.TLS, e.StartTLS); err != nil {
+		return err
 	}
 
 	tenantID, err := s.repo().TenantBySlug(ctx, e.Tenant)
@@ -79,15 +118,9 @@ func (s *Service) PollOnce(ctx context.Context) error {
 		return fmt.Errorf("emailin: tenant %q: %w", e.Tenant, err)
 	}
 
-	addr := fmt.Sprintf("%s:%d", e.Host, e.Port)
-	var c *client.Client
-	if e.TLS {
-		c, err = client.DialTLS(addr, nil)
-	} else {
-		c, err = client.Dial(addr)
-	}
+	c, err := s.dialIMAP()
 	if err != nil {
-		return fmt.Errorf("emailin: dial %s: %w", addr, err)
+		return err
 	}
 	defer func() { _ = c.Logout() }()
 	if err := c.Login(e.User, e.Password); err != nil {
@@ -113,6 +146,17 @@ func (s *Service) PollOnce(ctx context.Context) error {
 
 	for _, uid := range uids {
 		raw, err := s.fetch(c, uid)
+		if errors.Is(err, errMessageTooLarge) {
+			s.logger.Error("emailin: message exceeds size limit", "uid", uid)
+			if ierr := s.rejectLimited(ctx, tenantID, raw, uid, e.Mailbox, "message exceeds size limit"); ierr != nil && !seenAfterIngest(ierr) {
+				s.logger.Error("emailin: oversized reject did not commit", "uid", uid, "err", ierr)
+				continue
+			}
+			if err := s.markSeen(c, uid); err != nil {
+				s.logger.Warn("emailin: mark seen failed (dedup ledger still holds)", "uid", uid, "err", err)
+			}
+			continue
+		}
 		if err != nil {
 			s.logger.Error("emailin: fetch failed", "uid", uid, "err", err)
 			continue
@@ -183,7 +227,68 @@ func (s *Service) fetch(c *client.Client, uid uint32) ([]byte, error) {
 	if body == nil {
 		return nil, fmt.Errorf("emailin: no body for uid %d", uid)
 	}
-	return io.ReadAll(body)
+	return readLimited(body, maxRawBytes)
+}
+
+// rejectPlainIMAP refuses a cleartext LOGIN outside dev. TLS or STARTTLS
+// is required everywhere else. Dev may dial plaintext so local tests can
+// speak IMAP without a certificate.
+func rejectPlainIMAP(env string, implicitTLS, startTLS bool) error {
+	if implicitTLS || startTLS {
+		return nil
+	}
+	if env == "dev" {
+		return nil
+	}
+	return fmt.Errorf("emailin: plaintext IMAP refused when QUIK_ENV=%s; set QUIK_EMAILIN_TLS or QUIK_EMAILIN_STARTTLS", env)
+}
+
+func (s *Service) dialIMAP() (*client.Client, error) {
+	e := s.cfg.EmailIn
+	budget := s.commandTimeout()
+	dialer := &net.Dialer{Timeout: budget}
+	addr := fmt.Sprintf("%s:%d", e.Host, e.Port)
+	tlsCfg := &tls.Config{ServerName: e.Host, MinVersion: tls.VersionTLS12}
+	var (
+		c   *client.Client
+		err error
+	)
+	if e.TLS {
+		c, err = client.DialWithDialerTLS(dialer, addr, tlsCfg)
+	} else {
+		c, err = client.DialWithDialer(dialer, addr)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("emailin: dial %s: %w", addr, err)
+	}
+	c.Timeout = budget
+	if !e.TLS && e.StartTLS {
+		if err := c.StartTLS(tlsCfg); err != nil {
+			_ = c.Logout()
+			return nil, fmt.Errorf("emailin: starttls: %w", err)
+		}
+	}
+	return c, nil
+}
+
+func readLimited(r io.Reader, max int) ([]byte, error) {
+	buf := make([]byte, 0, 4096)
+	tmp := make([]byte, 32*1024)
+	for {
+		n, err := r.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+			if len(buf) > max {
+				return buf[:max], errMessageTooLarge
+			}
+		}
+		if err == io.EOF {
+			return buf, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 }
 
 func (s *Service) markSeen(c *client.Client, uid uint32) error {
@@ -198,7 +303,16 @@ func (s *Service) markSeen(c *client.Client, uid uint32) error {
 // Ingest parses one raw RFC822 message and files it. It is exported within
 // the package boundary (tests call it directly with a fake transport).
 func (s *Service) Ingest(ctx context.Context, tenantID string, raw []byte, uid uint32, mailbox string) (string, error) {
+	if len(raw) > maxRawBytes {
+		return "", s.rejectLimited(ctx, tenantID, raw, uid, mailbox, "message exceeds size limit")
+	}
 	msg, err := parseMessage(raw)
+	if errors.Is(err, errInvalidUTF8) || errors.Is(err, notify.ErrInvalidUTF8) {
+		return "", errInvalidUTF8
+	}
+	if errors.Is(err, notify.ErrMIMELimit) {
+		return "", s.rejectLimited(ctx, tenantID, raw, uid, mailbox, "mime limits exceeded")
+	}
 	if err != nil {
 		return "", err
 	}
@@ -246,17 +360,66 @@ func (s *Service) Ingest(ctx context.Context, tenantID string, raw []byte, uid u
 			}
 			return outcomeErr
 		}
-		if msg.from == "" {
+		if msg.from == "" && msg.replyToken == "" {
 			return recordFailure(fmt.Sprintf("message %s has no sender", messageID), "no sender address")
 		}
 
-		userID, err := r.EnsureRequester(ctx, tenantID, msg.from, msg.fromName)
-		if err != nil {
-			return recordFailure(fmt.Sprintf("ensure requester %q", msg.from), "requester: "+err.Error())
+		var (
+			userID, role string
+			permissions  []string
+			tokenTicket  string
+		)
+		if msg.replyToken != "" {
+			var tid, uid string
+			var ok bool
+			tid, uid, ok, err = r.LookupReplyToken(ctx, tenantID, msg.replyToken)
+			if err != nil {
+				return err
+			}
+			if ok {
+				tokenTicket = tid
+				userID = uid
+				role, permissions, err = r.MembershipAuthorization(ctx, tenantID, userID)
+				if err != nil || role == "" {
+					return s.recordQuarantine(ctx, r, id, "reply token is not an active member")
+				}
+			}
 		}
-		role, permissions, err := r.MembershipAuthorization(ctx, tenantID, userID)
-		if err != nil {
-			return err
+		if userID == "" && notify.AuthFromTrusted(msg.authResults, s.authserv()) && msg.from != "" {
+			userID, role, permissions, err = r.MemberByEmail(ctx, tenantID, msg.from)
+			if err != nil {
+				return err
+			}
+		}
+		if userID == "" {
+			if s.allowProvision(tenantID) && msg.from != "" {
+				userID, err = r.EnsureRequester(ctx, tenantID, msg.from, msg.fromName)
+				if err != nil {
+					return recordFailure(fmt.Sprintf("ensure requester %q", msg.from), "requester: "+err.Error())
+				}
+				role, permissions, err = r.MembershipAuthorization(ctx, tenantID, userID)
+				if err != nil {
+					return err
+				}
+			} else {
+				why := "untrusted sender"
+				if msg.from == "" {
+					why = "no sender address"
+				}
+				return s.recordQuarantine(ctx, r, id, why)
+			}
+		}
+		if permissions == nil {
+			permissions = []string{}
+		}
+		if tokenTicket != "" {
+			target, err := r.FollowMerged(ctx, tenantID, tokenTicket)
+			if err != nil {
+				return err
+			}
+			if target != "" {
+				msg.ticketRef = target
+			}
 		}
 		name := msg.fromName
 		if name == "" {
@@ -282,7 +445,11 @@ func (s *Service) Ingest(ctx context.Context, tenantID string, raw []byte, uid u
 
 		var watcherIDs []string
 		for _, ccAddr := range msg.cc {
-			if ccUID, err := r.EnsureRequester(ctx, tenantID, ccAddr, ""); err == nil && ccUID != "" && ccUID != userID {
+			ccUID, _, _, err := r.MemberByEmail(ctx, tenantID, ccAddr)
+			if err != nil {
+				return err
+			}
+			if ccUID != "" && ccUID != userID {
 				watcherIDs = append(watcherIDs, ccUID)
 			}
 		}
@@ -307,7 +474,9 @@ func (s *Service) Ingest(ctx context.Context, tenantID string, raw []byte, uid u
 				}
 				isRequester := existing.RequesterID != nil && *existing.RequesterID == userID
 				isStaff := identityGrant.Allows(authz.TicketsAssign)
-				if !isRequester && !participant && !isStaff {
+				// A reply token is the threading credential. After a merge it
+				// still authorizes a comment on the surviving ticket.
+				if !isRequester && !participant && !isStaff && tokenTicket == "" {
 					// A guessed ticket number is not a threading credential. Treat
 					// this as an unrelated inbound message and file a new ticket.
 					goto createStandalone
@@ -403,6 +572,80 @@ func (s *Service) ListIngestions(ctx context.Context, limit int) ([]repo.EmailIn
 // errFailureRecorded marker only after the surrounding transaction commits,
 // so the poller can distinguish a durable failure from a store blip that must
 // stay Unseen.
+func (s *Service) recordQuarantine(ctx context.Context, r *repo.EmailInRoutes, id, why string) error {
+	if err := r.LedgerResult(ctx, id, "quarantined", "", why); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) rejectLimited(ctx context.Context, tenantID string, raw []byte, uid uint32, mailbox, why string) error {
+	sum := sha256.Sum256(raw)
+	messageID := "sha256:" + hex.EncodeToString(sum[:])
+	var outcome error
+	err := db.RunInTenantTx(ctx, s.pool, tenantID, func(ctx context.Context, q db.Querier) error {
+		r := repo.NewEmailIn(q)
+		id, dup, err := r.LedgerInsert(ctx, tenantID, messageID, "", "(rejected)", mailbox, int64(uid))
+		if err != nil {
+			return err
+		}
+		if dup {
+			outcome = fmt.Errorf("emailin: %s: %w", why, errFailureRecorded)
+			return nil
+		}
+		outcome = s.recordFailure(ctx, r, id, why, why)
+		if errors.Is(outcome, errFailureRecorded) {
+			return nil
+		}
+		return outcome
+	})
+	if err != nil {
+		return err
+	}
+	if outcome != nil {
+		return outcome
+	}
+	return fmt.Errorf("emailin: %s: %w", why, errFailureRecorded)
+}
+
+func (s *Service) authserv() string {
+	if s.cfg == nil {
+		return ""
+	}
+	return s.cfg.EmailIn.AuthservID
+}
+
+// allowProvision is the narrow, off-by-default path that still creates
+// password-less requesters. It is capped per tenant per hour.
+func (s *Service) allowProvision(tenantID string) bool {
+	if s.cfg == nil || !s.cfg.EmailIn.AutoProvision {
+		return false
+	}
+	limit := s.cfg.EmailIn.ProvisionPerHour
+	if limit <= 0 {
+		return false
+	}
+	now := s.now()
+	s.provMu.Lock()
+	defer s.provMu.Unlock()
+	if s.provHits == nil {
+		s.provHits = map[string][]time.Time{}
+	}
+	window := now.Add(-time.Hour)
+	kept := s.provHits[tenantID][:0]
+	for _, t := range s.provHits[tenantID] {
+		if t.After(window) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= limit {
+		s.provHits[tenantID] = kept
+		return false
+	}
+	s.provHits[tenantID] = append(kept, now)
+	return true
+}
+
 func (s *Service) recordFailure(ctx context.Context, r *repo.EmailInRoutes, id, op, why string) error {
 	if err := r.LedgerResult(ctx, id, "failed", "", why); err != nil {
 		return fmt.Errorf("emailin: %s: %w", op, err)
@@ -415,10 +658,7 @@ func titleOr(subject string) string {
 	if subject == "" {
 		return "(no subject)"
 	}
-	if len(subject) > 200 {
-		subject = subject[:200]
-	}
-	return subject
+	return notify.TruncateRunes(subject, 200)
 }
 
 // --- message parsing ----------------------------------------------------------
@@ -431,6 +671,8 @@ type parsedMail struct {
 	subject     string
 	body        string
 	ticketRef   string
+	replyToken  string
+	authResults string
 	attachments []notify.InboundAttachment
 	isAutoReply bool
 }
@@ -444,26 +686,30 @@ type parsedMail struct {
 func parseMessage(raw []byte) (parsedMail, error) {
 	in, err := notify.ParseInbound(raw)
 	switch {
+	case errors.Is(err, notify.ErrInvalidUTF8):
+		return parsedMail{}, errInvalidUTF8
+	case errors.Is(err, notify.ErrMIMELimit):
+		return parsedMail{}, err
 	case err == nil:
-		return parsedMail{
-			messageID: in.MessageID, from: in.From, fromName: in.FromName, cc: in.CC,
-			subject: in.Subject, body: capBody(in.Body), ticketRef: in.TicketRef,
-			attachments: in.Attachments, isAutoReply: in.IsAutoReply,
-		}, nil
-	case errors.Is(err, notify.ErrNoSubject), errors.Is(err, notify.ErrNoBody):
-		body := strings.TrimSpace(in.Body)
-		if body == "" {
-			body = "(no text content)"
+		pm := mailFromInbound(in)
+		if !utf8.ValidString(pm.subject) || !utf8.ValidString(pm.body) {
+			return parsedMail{}, errInvalidUTF8
 		}
-		return parsedMail{
-			messageID: in.MessageID, from: in.From, fromName: in.FromName, cc: in.CC,
-			subject: in.Subject, // titleOr() renders "" as "(no subject)"
-			body:    capBody(body), ticketRef: in.TicketRef,
-			attachments: in.Attachments, isAutoReply: in.IsAutoReply,
-		}, nil
+		return pm, nil
+	case errors.Is(err, notify.ErrNoSubject), errors.Is(err, notify.ErrNoBody):
+		if strings.TrimSpace(in.Body) == "" {
+			in.Body = "(no text content)"
+		}
+		pm := mailFromInbound(in)
+		if !utf8.ValidString(pm.subject) || !utf8.ValidString(pm.body) {
+			return parsedMail{}, errInvalidUTF8
+		}
+		return pm, nil
 	default:
 		// Not headers we can read at all: file the bytes so a weird
 		// client's mail still lands somewhere instead of vanishing.
+		// Invalid UTF-8 in a real message is handled above; this path is
+		// only for blobs that are not mail.
 		return parsedMail{
 			subject: "(unreadable message)",
 			body:    capBody(string(raw)),
@@ -471,10 +717,19 @@ func parseMessage(raw []byte) (parsedMail, error) {
 	}
 }
 
+func mailFromInbound(in notify.Inbound) parsedMail {
+	return parsedMail{
+		messageID: in.MessageID, from: in.From, fromName: in.FromName, cc: in.CC,
+		subject: in.Subject, body: capBody(in.Body), ticketRef: in.TicketRef,
+		replyToken: in.ReplyToken, authResults: in.AuthResults,
+		attachments: in.Attachments, isAutoReply: in.IsAutoReply,
+	}
+}
+
 func capBody(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) > maxBodyChars {
-		s = s[:maxBodyChars] + "\n…[truncated]"
+	if utf8.RuneCountInString(s) <= maxBodyRunes {
+		return s
 	}
-	return s
+	return notify.TruncateRunes(s, maxBodyRunes) + "\n…[truncated]"
 }

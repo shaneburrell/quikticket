@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestQuietHours(t *testing.T) {
@@ -144,6 +145,27 @@ func TestParseInboundHTMLFallbackAndSubjectless(t *testing.T) {
 	}
 	if _, err := ParseInbound([]byte("From: x@y.z\r\n\r\nno subject here")); err == nil {
 		t.Fatal("subjectless email must be rejected")
+	}
+}
+
+func TestParseInboundDecodesLatin1(t *testing.T) {
+	raw := []byte("From: pat@example.com\r\n" +
+		"Subject: cafe\r\n" +
+		"Content-Type: text/plain; charset=iso-8859-1\r\n\r\n" +
+		"caf\xe9\r\n")
+	in, err := ParseInbound(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(in.Body, "café") || !utf8.ValidString(in.Body) {
+		t.Fatalf("latin-1 body: %q", in.Body)
+	}
+}
+
+func TestTruncateRunesDoesNotSplit(t *testing.T) {
+	got := TruncateRunes("ééé", 2)
+	if got != "éé" || !utf8.ValidString(got) {
+		t.Fatalf("truncate %q", got)
 	}
 }
 

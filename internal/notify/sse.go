@@ -191,7 +191,7 @@ func (h *sseHub) broadcast(generation uint64, event inboxEvent) {
 func (s *Service) Stream(w http.ResponseWriter, r *http.Request) {
 	a, ok := tenant.FromContext(r.Context())
 	if !ok || a.UserID == "" {
-		http.Error(w, `{"error":"unauthenticated"}`, http.StatusUnauthorized)
+		writeProblem(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
 		return
 	}
 	// The cap bounds local fan-out and response goroutines. Refusal is transient:
@@ -199,24 +199,29 @@ func (s *Service) Stream(w http.ResponseWriter, r *http.Request) {
 	if s.sseLive.Add(1) > int64(s.cfg.Notify.SSEMaxStreams) {
 		s.sseLive.Add(-1)
 		w.Header().Set("Retry-After", "5")
-		http.Error(w, `{"error":"stream capacity reached"}`, http.StatusServiceUnavailable)
+		writeProblem(w, http.StatusServiceUnavailable, "stream_capacity", "stream capacity reached")
 		return
 	}
 	defer s.sseLive.Add(-1)
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		http.Error(w, `{"error":"streaming unsupported"}`, http.StatusInternalServerError)
+		writeProblem(w, http.StatusInternalServerError, "streaming_unsupported", "streaming unsupported")
 		return
 	}
 	events, unsubscribe, err := s.sseHub.subscribe(r.Context())
 	if err != nil {
-		http.Error(w, `{"error":"backend unavailable"}`, http.StatusServiceUnavailable)
+		writeProblem(w, http.StatusServiceUnavailable, "backend_unavailable", "backend unavailable")
 		return
 	}
 	defer unsubscribe()
 
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	// The router already sets Cache-Control: no-store on this route. Setting
+	// it again would replace that single directive. Streams that are not
+	// behind the router still need an explicit no-cache.
+	if w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no") // nginx: do not buffer this stream
 
@@ -282,4 +287,21 @@ func (s *Service) Stream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// writeProblem renders an RFC 9457 body before any event-stream bytes.
+// request_id is the correlation id the RequestID middleware already stored
+// on the response (X-Request-Id). Call this before the stream starts.
+func writeProblem(w http.ResponseWriter, status int, code, detail string) {
+	reqID := w.Header().Get("X-Request-Id")
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"type":       "https://quikticket.dev/errors/" + code,
+		"title":      http.StatusText(status),
+		"status":     status,
+		"code":       code,
+		"detail":     detail,
+		"request_id": reqID,
+	})
 }
