@@ -8,7 +8,9 @@ package imports
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"strings"
@@ -18,7 +20,9 @@ import (
 
 	"github.com/shaneburrell/quikticket/internal/authn"
 	"github.com/shaneburrell/quikticket/internal/authz"
+	"github.com/shaneburrell/quikticket/internal/clock"
 	"github.com/shaneburrell/quikticket/internal/config"
+	"github.com/shaneburrell/quikticket/internal/db"
 	"github.com/shaneburrell/quikticket/internal/repo"
 	"github.com/shaneburrell/quikticket/internal/tenant"
 	"github.com/shaneburrell/quikticket/internal/tickets"
@@ -76,11 +80,19 @@ type Service struct {
 	cfg     *config.Config
 	pool    *pgxpool.Pool
 	tickets *tickets.Service
+	clk     clock.Clock
 }
 
 // New wires the importer onto the same tickets service the API uses.
 func New(cfg *config.Config, pool *pgxpool.Pool, ticketSvc *tickets.Service) *Service {
-	return &Service{cfg: cfg, pool: pool, tickets: ticketSvc}
+	return &Service{cfg: cfg, pool: pool, tickets: ticketSvc, clk: clock.Real{}}
+}
+
+func (s *Service) now() time.Time {
+	if s.clk == nil {
+		return clock.Real{}.Now()
+	}
+	return s.clk.Now()
 }
 
 func csvRows(data io.Reader) ([]([]string), error) {
@@ -124,8 +136,9 @@ func cell(row []string, h map[string]int, name string) string {
 		return ""
 	}
 	v := strings.TrimSpace(row[i])
-	if len(v) > maxCellLen {
-		return v[:maxCellLen]
+	r := []rune(v)
+	if len(r) > maxCellLen {
+		return string(r[:maxCellLen])
 	}
 	return v
 }
@@ -212,7 +225,7 @@ func (s *Service) ImportUsers(ctx context.Context, data io.Reader, dryRun bool) 
 			continue
 		}
 		if _, err := ident.CreateInvite(ctx, a.TenantID, email, role,
-			authn.HashToken(secret), a.UserID, time.Now().UTC().Add(inviteTTL)); err != nil {
+			authn.HashToken(secret), a.UserID, s.now().Add(inviteTTL)); err != nil {
 			rep.add(Row{Line: line, Key: key, Status: "failed", Detail: err.Error()},
 				&rep.Did, &rep.WouldDo, &rep.Skipped, &rep.Failed)
 			continue
@@ -249,6 +262,19 @@ func (s *Service) ImportTickets(ctx context.Context, data io.Reader, dryRun bool
 		return rep, err
 	}
 	ident := repo.NewIdentity(s.pool)
+	knownTypes := map[string]bool{}
+	if err := db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		types, err := repo.NewTickets(q).TicketTypes(ctx, a.TenantID, true)
+		if err != nil {
+			return err
+		}
+		for _, t := range types {
+			knownTypes[strings.ToLower(t.Name)] = true
+		}
+		return nil
+	}); err != nil {
+		return rep, fmt.Errorf("imports: ticket types: %w", err)
+	}
 	for i, row := range rows[1:] {
 		line := i + 2
 		title := cell(row, h, "title")
@@ -257,18 +283,29 @@ func (s *Service) ImportTickets(ctx context.Context, data io.Reader, dryRun bool
 			typ = "incident"
 		}
 		reqEmail := strings.ToLower(cell(row, h, "requester"))
-		if title == "" {
-			rep.add(Row{Line: line, Key: strings.Join(row, ","), Status: "failed", Detail: "empty title"},
+		desc := cell(row, h, "description")
+		if n := len([]rune(title)); n < 3 || n > tickets.MaxTitleLength {
+			detail := "empty title"
+			if title != "" {
+				detail = fmt.Sprintf("title must be 3-%d characters", tickets.MaxTitleLength)
+			}
+			rep.add(Row{Line: line, Key: strings.Join(row, ","), Status: "failed", Detail: detail},
+				&rep.Did, &rep.WouldDo, &rep.Skipped, &rep.Failed)
+			continue
+		}
+		if !knownTypes[typ] {
+			rep.add(Row{Line: line, Key: title, Status: "failed", Detail: "unknown type: " + typ},
 				&rep.Did, &rep.WouldDo, &rep.Skipped, &rep.Failed)
 			continue
 		}
 		in := tickets.CreateInput{
 			Type:        typ,
 			Title:       title,
-			Description: cell(row, h, "description"),
+			Description: desc,
 			Priority:    strings.ToLower(cell(row, h, "priority")),
 			Category:    cell(row, h, "category"),
 			Source:      "import",
+			Tags:        []string{importTag(row, h, typ, title, reqEmail, desc)},
 		}
 		if in.Priority != "" && !validPriority(in.Priority) {
 			rep.add(Row{Line: line, Key: title, Status: "failed", Detail: "unknown priority: " + in.Priority},
@@ -284,6 +321,17 @@ func (s *Service) ImportTickets(ctx context.Context, data io.Reader, dryRun bool
 				continue
 			}
 			in.RequesterID = uid
+		}
+		found, err := s.importedTicket(ctx, a.TenantID, in.Tags[0])
+		if err != nil {
+			rep.add(Row{Line: line, Key: title, Status: "failed", Detail: err.Error()},
+				&rep.Did, &rep.WouldDo, &rep.Skipped, &rep.Failed)
+			continue
+		}
+		if found {
+			rep.add(Row{Line: line, Key: title, Status: "skipped", Detail: "already imported"},
+				&rep.Did, &rep.WouldDo, &rep.Skipped, &rep.Failed)
+			continue
 		}
 		if dryRun {
 			rep.add(Row{Line: line, Key: title, Status: "would_create", Detail: typ},
@@ -317,4 +365,30 @@ func validPriority(p string) bool {
 		return true
 	}
 	return false
+}
+
+// importTag is a stable identity for one CSV row. An external_id or id column
+// wins; otherwise the tag is a hash of the fields that define the ticket.
+func importTag(row []string, h map[string]int, typ, title, requester, description string) string {
+	key := cell(row, h, "external_id")
+	if key == "" {
+		key = cell(row, h, "id")
+	}
+	if key == "" {
+		key = typ + "\n" + title + "\n" + requester + "\n" + description
+	}
+	sum := sha256.Sum256([]byte(key))
+	return "import-" + hex.EncodeToString(sum[:8])
+}
+
+func (s *Service) importedTicket(ctx context.Context, tenantID, tag string) (bool, error) {
+	var n int
+	err := db.RunInTenantTx(ctx, s.pool, tenantID, func(ctx context.Context, q db.Querier) error {
+		found, _, _, err := repo.NewTickets(q).SearchTickets(ctx, repo.TicketFilter{
+			TenantID: tenantID, Tags: []string{tag}, Limit: 1,
+		})
+		n = len(found)
+		return err
+	})
+	return n > 0, err
 }

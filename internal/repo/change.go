@@ -33,6 +33,91 @@ type ChangeRoutes struct {
 // NewChange wraps a pool or tx.
 func NewChange(q db.Querier) *ChangeRoutes { return &ChangeRoutes{Q: q} }
 
+// TenantCursor is one tenant in created_at, id order for keyset paging.
+type TenantCursor struct {
+	ID        string
+	CreatedAt time.Time
+}
+
+// ListTenantIDs pages tenants by (created_at, id). An empty afterID starts
+// at the beginning. The comparison sits in CASE so a NULL cursor does not
+// cast an unused parameter.
+func (r *ChangeRoutes) ListTenantIDs(ctx context.Context, after time.Time, afterID string, limit int) ([]TenantCursor, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var cursorID any
+	var cursorAt any
+	if afterID != "" {
+		cursorID = afterID
+		cursorAt = after
+	}
+	rows, err := r.Q.Query(ctx, `
+		SELECT id::text, created_at FROM tenants
+		WHERE CASE
+			WHEN $1::uuid IS NULL THEN true
+			ELSE (created_at, id) > ($2::timestamptz, $1::uuid)
+		END
+		ORDER BY created_at, id
+		LIMIT $3`, cursorID, cursorAt, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TenantCursor
+	for rows.Next() {
+		var t TenantCursor
+		if err := rows.Scan(&t.ID, &t.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// CIServiceOwner returns the CI's owner, or the business service owner when
+// the CI itself has none. A missing CI yields an empty string.
+func (r *ChangeRoutes) CIServiceOwner(ctx context.Context, tenantID, ciID string) (string, error) {
+	var owner string
+	err := r.Q.QueryRow(ctx, `
+		SELECT COALESCE(c.owner_id::text, b.owner_id::text, '')
+		FROM configuration_items c
+		LEFT JOIN business_services b ON b.ci_id = c.id AND b.tenant_id = c.tenant_id
+		WHERE c.id = $2::uuid AND c.tenant_id = $1::uuid`, tenantID, ciID).Scan(&owner)
+	if db.IsNotFound(err) {
+		return "", nil
+	}
+	return owner, err
+}
+
+// ApprovalSubject loads the request's change id (when the entity is a change),
+// that change's number, and the request subject.
+func (r *ChangeRoutes) ApprovalSubject(ctx context.Context, requestID string) (changeID, number, subject string, err error) {
+	err = r.Q.QueryRow(ctx, `
+		SELECT CASE WHEN a.entity_type = 'change' THEN a.entity_id::text ELSE '' END,
+		       CASE WHEN a.entity_type = 'change' THEN COALESCE(c.number::text, '') ELSE '' END,
+		       COALESCE(a.subject, '')
+		FROM approval_requests a
+		LEFT JOIN changes c ON c.id = a.entity_id AND a.entity_type = 'change'
+		WHERE a.id = $1::uuid`, requestID).Scan(&changeID, &number, &subject)
+	if db.IsNotFound(err) {
+		return "", "", "", nil
+	}
+	return changeID, number, subject, err
+}
+
+// InsertOutbox writes one event inside the caller's transaction.
+func (r *ChangeRoutes) InsertOutbox(ctx context.Context, tenantID, aggregateType, aggregateID, eventType string, payload []byte) error {
+	if len(payload) == 0 {
+		payload = []byte(`{}`)
+	}
+	_, err := r.Q.Exec(ctx, `
+		INSERT INTO outbox_events (tenant_id, aggregate_type, aggregate_id, event_type, payload, headers)
+		VALUES ($1, $2, $3, $4, $5::jsonb, '{}'::jsonb)`,
+		tenantID, aggregateType, aggregateID, eventType, payload)
+	return err
+}
+
 // --- changes --------------------------------------------------------------------
 
 type Change struct {
@@ -65,6 +150,7 @@ type Change struct {
 	ImplementedAt *time.Time      `json:"implemented_at,omitempty"`
 	ClosedAt      *time.Time      `json:"closed_at,omitempty"`
 	CreatedByName string          `json:"created_by_name,omitempty"`
+	CreatedBy     string          `json:"-"`
 	CreatedAt     time.Time       `json:"created_at"`
 	UpdatedAt     time.Time       `json:"updated_at"`
 }
@@ -75,7 +161,7 @@ const chgCols = `c.id, c.number, c.short_description, c.description, c.kind, c.s
 	COALESCE(rel.name, ''), c.owner_id, COALESCE(u.display_name, ''), c.scheduled_start,
 	c.scheduled_end, c.implementation_plan, c.backout_plan, c.tasks, c.verify_notes,
 	c.review_notes, c.conflict_report, c.close_reason, c.submitted_at, c.implemented_at,
-	c.closed_at, COALESCE(cb.display_name, ''), c.created_at, c.updated_at`
+	c.closed_at, COALESCE(cb.display_name, ''), COALESCE(c.created_by::text, ''), c.created_at, c.updated_at`
 
 const chgFrom = ` FROM changes c
 	LEFT JOIN configuration_items ci ON ci.id = c.ci_id
@@ -91,7 +177,7 @@ func scanChange(scan func(dest ...any) error) (Change, error) {
 		&c.ReleaseID, &c.ReleaseName, &c.OwnerID, &c.OwnerName, &c.SchedStart,
 		&c.SchedEnd, &c.ImplPlan, &c.BackoutPlan, &c.Tasks, &c.VerifyNotes,
 		&c.ReviewNotes, &c.Conflicts, &c.CloseReason, &c.SubmittedAt, &c.ImplementedAt,
-		&c.ClosedAt, &c.CreatedByName, &c.CreatedAt, &c.UpdatedAt)
+		&c.ClosedAt, &c.CreatedByName, &c.CreatedBy, &c.CreatedAt, &c.UpdatedAt)
 	return c, err
 }
 
@@ -327,7 +413,7 @@ func (r *ChangeRoutes) DeleteChange(ctx context.Context, tenantID, id string) er
 func (r *ChangeRoutes) ChangeCIs(ctx context.Context, tenantID, changeID string) ([]CI, error) {
 	rows, err := r.Q.Query(ctx, `SELECT `+ciCols+ciFrom+`
 		JOIN change_ci_links l ON l.ci_id = c.id
-		WHERE l.tenant_id = $1 AND l.change_id = $2::uuid ORDER BY lower(c.name)`, tenantID, changeID)
+		WHERE l.tenant_id = $1 AND l.change_id = $2::uuid ORDER BY lower(c.name) LIMIT 200`, tenantID, changeID)
 	if err != nil {
 		return nil, err
 	}
@@ -742,6 +828,17 @@ func (r *ChangeRoutes) HasPendingOrApproved(ctx context.Context, tenantID, entit
 	return sealed, err
 }
 
+// VoidApprovalsFor cancels a pending or approved request so a material edit
+// (a schedule change after the CAB has seen it) must be approved again.
+func (r *ChangeRoutes) VoidApprovalsFor(ctx context.Context, tenantID, entityType, entityID string) error {
+	_, err := r.Q.Exec(ctx, `
+		UPDATE approval_requests SET state = 'cancelled', decided_at = clock_timestamp()
+		WHERE tenant_id = $1 AND entity_type = $2 AND entity_id = $3::uuid
+		  AND state IN ('pending', 'approved')`,
+		tenantID, entityType, entityID)
+	return err
+}
+
 // CancelApprovalsFor voids open requests for an entity (change cancelled,
 // or any transition out of approve other than implement).
 func (r *ChangeRoutes) CancelApprovalsFor(ctx context.Context, tenantID, entityType, entityID string) error {
@@ -977,7 +1074,7 @@ func (r *ChangeRoutes) ListModels(ctx context.Context, tenantID string) ([]Chang
 	rows, err := r.Q.Query(ctx, `
 		SELECT id, name, description, risk_cap, max_duration_mins, implementation_plan,
 		       backout_plan, tasks, requires_approval, is_active
-		FROM change_models WHERE tenant_id = $1 ORDER BY lower(name)`, tenantID)
+		FROM change_models WHERE tenant_id = $1 ORDER BY lower(name) LIMIT 200`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -1053,7 +1150,7 @@ func (r *ChangeRoutes) ListReleases(ctx context.Context, tenantID string) ([]Rel
 	rows, err := r.Q.Query(ctx, `
 		SELECT r.id, r.name, r.description, r.planned_on, r.state,
 		       (SELECT count(*) FROM changes c WHERE c.release_id = r.id)
-		FROM releases r WHERE r.tenant_id = $1 ORDER BY lower(r.name)`, tenantID)
+		FROM releases r WHERE r.tenant_id = $1 ORDER BY lower(r.name) LIMIT 200`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -1117,7 +1214,7 @@ func (r *ChangeRoutes) ListFreezeWindows(ctx context.Context, tenantID string) (
 		FROM change_freeze_windows f
 		LEFT JOIN business_services b ON b.id = f.scope_service_id
 		WHERE f.tenant_id = $1::uuid
-		ORDER BY f.starts_at, lower(f.name)`, tenantID)
+		ORDER BY f.starts_at, lower(f.name) LIMIT 200`, tenantID)
 	if err != nil {
 		return nil, err
 	}

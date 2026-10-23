@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/shaneburrell/quikticket/internal/db"
 	"github.com/shaneburrell/quikticket/internal/repo"
@@ -15,29 +16,28 @@ import (
 // both safe. The ladder: user step → its escalate_role; role step steps one
 // level up (manager → admin); the new window is another 4 hours.
 func (s *Service) TickOnce(ctx context.Context) error {
-	rows, err := s.pool.Query(ctx, `SELECT id::text FROM tenants ORDER BY created_at LIMIT 200`)
-	if err != nil {
-		return fmt.Errorf("change: list tenants: %w", err)
-	}
-	var tenants []string
-	for rows.Next() {
-		var t string
-		if err := rows.Scan(&t); err != nil {
-			rows.Close()
-			return err
+	const pageSize = 200
+	var after time.Time
+	var afterID string
+	for {
+		page, err := repo.NewChange(s.pool).ListTenantIDs(ctx, after, afterID, pageSize)
+		if err != nil {
+			return fmt.Errorf("change: list tenants: %w", err)
 		}
-		tenants = append(tenants, t)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, tenantID := range tenants {
-		if err := s.escalateTenant(ctx, tenantID); err != nil {
-			s.logger.Error("change escalation pass failed", "tenant", tenantID, "err", err)
+		if len(page) == 0 {
+			return nil
+		}
+		for _, t := range page {
+			if err := s.escalateTenant(ctx, t.ID); err != nil {
+				s.logger.Error("change escalation pass failed", "tenant", t.ID, "err", err)
+			}
+		}
+		last := page[len(page)-1]
+		after, afterID = last.CreatedAt, last.ID
+		if len(page) < pageSize {
+			return nil
 		}
 	}
-	return nil
 }
 
 func (s *Service) escalateTenant(ctx context.Context, tenantID string) error {
@@ -55,13 +55,10 @@ func (s *Service) escalateTenant(ctx context.Context, tenantID string) error {
 				return err
 			}
 			escalated = true
-			// audit rides the change row when the entity is a change
-			var changeID, number string
-			_ = q.QueryRow(ctx, `
-				SELECT a.entity_id::text, COALESCE(c.number::text, '')
-				FROM approval_requests a
-				LEFT JOIN changes c ON c.id = a.entity_id
-				WHERE a.id = $1::uuid AND a.entity_type = 'change'`, st.RequestID).Scan(&changeID, &number)
+			changeID, number, subject, err := r.ApprovalSubject(ctx, st.RequestID)
+			if err != nil {
+				return fmt.Errorf("change: approval subject: %w", err)
+			}
 			if changeID != "" {
 				if err := r.AuditChange(ctx, tenantID, changeID, "", "approval:escalated",
 					mustJSON(map[string]any{"step": st.Label, "to": kind + ":" + ref})); err != nil {
@@ -73,19 +70,17 @@ func (s *Service) escalateTenant(ctx context.Context, tenantID string) error {
 				return err
 			}
 			if number == "" {
-				_ = q.QueryRow(ctx, `SELECT subject FROM approval_requests WHERE id = $1::uuid`,
-					st.RequestID).Scan(&number)
+				number = subject
 			}
-			payload, _ := json.Marshal(map[string]any{
+			payload, err := json.Marshal(map[string]any{
 				"change_id": changeID, "number": number, "title": st.Label,
 				"detail":     "approval step escalated to " + kind + ":" + ref,
 				"recipients": recipients,
 			})
-			_, err = q.Exec(ctx, `
-				INSERT INTO outbox_events (tenant_id, aggregate_type, aggregate_id, event_type, payload, headers)
-				VALUES ($1, 'approval', $2, 'approval.escalated', $3, '{}'::jsonb)`,
-				tenantID, st.RequestID, payload)
-			return err
+			if err != nil {
+				return err
+			}
+			return r.InsertOutbox(ctx, tenantID, "approval", st.RequestID, "approval.escalated", payload)
 		})
 		if err != nil {
 			s.logger.Error("escalate step", "step", st.ID, "err", err)

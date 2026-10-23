@@ -202,6 +202,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (repo.Change, erro
 				return fmt.Errorf("change: risk %s exceeds the %s cap of standard model %s: %w",
 					risk, m.RiskCap, m.Name, ErrInvalid)
 			}
+			if err := scheduleWithin(in.ScheduledStart, in.ScheduledEnd, m.MaxDurMins); err != nil {
+				return err
+			}
 			modelID = m.ID
 			if len(in.Tasks) == 0 {
 				tasks = string(m.Tasks)
@@ -328,6 +331,9 @@ func (s *Service) Update(ctx context.Context, ref string, in UpdateInput) (repo.
 		if err != nil {
 			return err
 		}
+		if err := requireChangeActor(ctx, c, a.UserID); err != nil {
+			return err
+		}
 		if oneOf(c.State, []string{"implement", "verify", "review", "closed", "cancelled"}) {
 			return fmt.Errorf("change: %s cannot be edited in state %s: %w", c.Number, c.State, ErrState)
 		}
@@ -396,12 +402,31 @@ func (s *Service) Update(ctx context.Context, ref string, in UpdateInput) (repo.
 			if start != nil && end != nil && !end.After(*start) {
 				return fmt.Errorf("change: schedule end must be after start: %w", ErrInvalid)
 			}
+			if err := s.enforceModelDuration(ctx, r, a.TenantID, c, start, end); err != nil {
+				return err
+			}
 			if oneOf(c.State, []string{"schedule", "approve"}) {
 				rep, err := s.checkFreeze(ctx, r, a.TenantID, c, start, end)
 				if err != nil {
 					return err
 				}
 				sets["conflict_report"] = mustJSON(rep)
+			}
+			sealed, err := r.HasPendingOrApproved(ctx, a.TenantID, "change", c.ID)
+			if err != nil {
+				return err
+			}
+			if sealed {
+				if err := r.VoidApprovalsFor(ctx, a.TenantID, "change", c.ID); err != nil {
+					return err
+				}
+				if c.State == "approve" {
+					sets["state"] = "schedule"
+				}
+				if err := r.AuditChange(ctx, a.TenantID, c.ID, a.UserID, "approval:reopened",
+					mustJSON(map[string]any{"why": "schedule changed after approval"})); err != nil {
+					return err
+				}
 			}
 			sets["scheduled_start"] = start
 			sets["scheduled_end"] = end
@@ -454,6 +479,9 @@ func (s *Service) Delete(ctx context.Context, ref string) error {
 	c, err := s.repo(ctx).GetChange(ctx, a.TenantID, ref)
 	if err != nil {
 		return notFound(err)
+	}
+	if err := requireChangeActor(ctx, c, a.UserID); err != nil {
+		return err
 	}
 	if c.State != "draft" {
 		return fmt.Errorf("change: only drafts can be deleted (state %s): %w", c.State, ErrState)
@@ -515,6 +543,9 @@ func (s *Service) Transition(ctx context.Context, ref string, in TransitionInput
 			if !end.After(*start) {
 				return fmt.Errorf("change: schedule end must be after start: %w", ErrInvalid)
 			}
+			if err := s.enforceModelDuration(ctx, r, a.TenantID, c, start, end); err != nil {
+				return err
+			}
 			sets["scheduled_start"], sets["scheduled_end"] = start, end
 			rep, err := s.checkFreeze(ctx, r, a.TenantID, c, start, end)
 			if err != nil {
@@ -534,11 +565,19 @@ func (s *Service) Transition(ctx context.Context, ref string, in TransitionInput
 			if !ok {
 				return fmt.Errorf("change: %s is not approved yet (submit for approval first): %w", c.Number, ErrGuard)
 			}
+			if c.SchedStart == nil || c.SchedEnd == nil {
+				return fmt.Errorf("change: %s needs a schedule window before implementation: %w", c.Number, ErrGuard)
+			}
 			// A blocking freeze declared after scheduling still stops the rollout.
-			if c.SchedStart != nil && c.SchedEnd != nil {
-				if _, err := s.checkFreeze(ctx, r, a.TenantID, c, c.SchedStart, c.SchedEnd); err != nil {
-					return err
-				}
+			if _, err := s.checkFreeze(ctx, r, a.TenantID, c, c.SchedStart, c.SchedEnd); err != nil {
+				return err
+			}
+			now := s.now()
+			if now.Before(*c.SchedStart) || !now.Before(*c.SchedEnd) {
+				return fmt.Errorf("change: %s is outside its schedule window: %w", c.Number, ErrGuard)
+			}
+			if err := s.enforceModelDuration(ctx, r, a.TenantID, c, c.SchedStart, c.SchedEnd); err != nil {
+				return err
 			}
 			sets["implemented_at"] = repo.Raw("clock_timestamp()")
 		case "review":
@@ -654,23 +693,22 @@ func approvalPlan(kind, risk, impact string, dueMins int) []repo.StepInput {
 
 // ownerStep upgrades the generic plan when the primary CI has a named owner:
 // the acceptance line "2 approvals including the service owner" lands.
-func ownerStepFor(ctx context.Context, q db.Querier, tenantID string, c repo.Change, base []repo.StepInput) []repo.StepInput {
+// A database error is returned; an absent owner leaves the plan unchanged.
+func ownerStepFor(ctx context.Context, r *repo.ChangeRoutes, tenantID string, c repo.Change, base []repo.StepInput) ([]repo.StepInput, error) {
 	if c.CIID == "" || len(base) < 2 || base[0].Label != "Service owner" {
-		return base
+		return base, nil
 	}
-	var owner string
-	err := q.QueryRow(ctx, `
-		SELECT COALESCE(c.owner_id::text, b.owner_id::text, '')
-		FROM configuration_items c
-		LEFT JOIN business_services b ON b.ci_id = c.id AND b.tenant_id = c.tenant_id
-		WHERE c.id = $2::uuid AND c.tenant_id = $1`, tenantID, c.CIID).Scan(&owner)
-	if err != nil || owner == "" {
-		return base
+	owner, err := r.CIServiceOwner(ctx, tenantID, c.CIID)
+	if err != nil {
+		return nil, fmt.Errorf("change: service owner: %w", err)
+	}
+	if owner == "" {
+		return base, nil
 	}
 	out := append([]repo.StepInput{}, base...)
 	out[0] = repo.StepInput{Label: "Service owner", ApproverKind: "user", ApproverRef: owner,
 		Quorum: 1, DueMins: base[0].DueMins, EscalateRole: "admin"}
-	return out
+	return out, nil
 }
 
 // Submit moves assess → approve and builds the approval request (or waves it
@@ -695,6 +733,9 @@ func (s *Service) Submit(ctx context.Context, ref string) (repo.Change, error) {
 		}
 		c, err := r.GetChange(ctx, a.TenantID, ref)
 		if err != nil {
+			return err
+		}
+		if err := requireChangeActor(ctx, c, a.UserID); err != nil {
 			return err
 		}
 		if c.State == "draft" {
@@ -752,7 +793,10 @@ func (s *Service) Submit(ctx context.Context, ref string) (repo.Change, error) {
 		if c.Kind == "emergency" {
 			dueMins = 120
 		}
-		plan := ownerStepFor(ctx, q, a.TenantID, c, approvalPlan(c.Kind, c.Risk, c.Impact, dueMins))
+		plan, err := ownerStepFor(ctx, r, a.TenantID, c, approvalPlan(c.Kind, c.Risk, c.Impact, dueMins))
+		if err != nil {
+			return err
+		}
 		reqID, err := r.CreateApprovalRequest(ctx, a.TenantID, "change", c.ID,
 			c.Number+": "+c.ShortDesc, "sequential", a.UserID, plan)
 		if db.IsUnique(err) {
@@ -855,9 +899,14 @@ func pendingRecipients(ctx context.Context, r *repo.ChangeRoutes, tenantID strin
 }
 
 // Decide records the actor's approval/rejection of the change's active step.
+// change:read is required here, not only on the HTTP route: MCP calls this
+// method directly and must not skip the check.
 func (s *Service) Decide(ctx context.Context, ref string, approve bool, comment string) (repo.ApprovalRequest, string, error) {
 	a, err := actorFrom(ctx)
 	if err != nil {
+		return repo.ApprovalRequest{}, "", err
+	}
+	if err := authz.Require(ctx, authz.ChangeRead); err != nil {
 		return repo.ApprovalRequest{}, "", err
 	}
 	decision := "rejected"
@@ -1031,7 +1080,10 @@ func (s *Service) Conflicts(ctx context.Context, ref string) (repo.ChangeConflic
 	if c.SchedStart == nil || c.SchedEnd == nil {
 		return repo.ChangeConflict{}, fmt.Errorf("change: %s has no schedule window to check: %w", c.Number, ErrInvalid)
 	}
-	rep := s.scanConflicts(ctx, s.repo(ctx), a.TenantID, c, c.SchedStart, c.SchedEnd)
+	rep, err := s.scanConflicts(ctx, s.repo(ctx), a.TenantID, c, c.SchedStart, c.SchedEnd)
+	if err != nil {
+		return repo.ChangeConflict{}, err
+	}
 	if _, err := s.repo(ctx).UpdateChange(ctx, a.TenantID, c.ID, c.State, map[string]any{"conflict_report": mustJSON(rep)}); err != nil {
 		return repo.ChangeConflict{}, notFound(err)
 	}
@@ -1042,12 +1094,19 @@ func (s *Service) Conflicts(ctx context.Context, ref string) (repo.ChangeConflic
 // that overlaps a blocking freeze. It fails closed when freezes cannot be read.
 func (s *Service) checkFreeze(ctx context.Context, r *repo.ChangeRoutes, tenantID string,
 	c repo.Change, start, end *time.Time) (repo.ChangeConflict, error) {
-	rep := s.scanConflicts(ctx, r, tenantID, c, start, end)
+	rep, err := s.scanConflicts(ctx, r, tenantID, c, start, end)
+	if err != nil {
+		return rep, err
+	}
 	if c.Kind == "emergency" || start == nil || end == nil {
 		return rep, nil
 	}
 	if rep.Freezes == nil {
-		freezes, err := r.OverlappingFreezeWindows(ctx, tenantID, scopeCIs(ctx, r, tenantID, c), *start, *end)
+		ids, err := scopeCIs(ctx, r, tenantID, c)
+		if err != nil {
+			return rep, err
+		}
+		freezes, err := r.OverlappingFreezeWindows(ctx, tenantID, ids, *start, *end)
 		if err != nil {
 			return rep, fmt.Errorf("change: freeze check: %w", err)
 		}
@@ -1062,37 +1121,77 @@ func (s *Service) checkFreeze(ctx context.Context, r *repo.ChangeRoutes, tenantI
 	return rep, nil
 }
 
-func scopeCIs(ctx context.Context, r *repo.ChangeRoutes, tenantID string, c repo.Change) []string {
+func scopeCIs(ctx context.Context, r *repo.ChangeRoutes, tenantID string, c repo.Change) ([]string, error) {
 	ids := []string{}
 	if c.CIID != "" {
 		ids = append(ids, c.CIID)
 	}
-	if extra, err := r.ChangeCIs(ctx, tenantID, c.ID); err == nil {
-		for _, x := range extra {
-			ids = append(ids, x.ID)
-		}
+	extra, err := r.ChangeCIs(ctx, tenantID, c.ID)
+	if err != nil {
+		return nil, fmt.Errorf("change: scope cis: %w", err)
 	}
-	return dedupe(ids)
+	for _, x := range extra {
+		ids = append(ids, x.ID)
+	}
+	return dedupe(ids), nil
 }
 
 func (s *Service) scanConflicts(ctx context.Context, r *repo.ChangeRoutes, tenantID string,
-	c repo.Change, start, end *time.Time) repo.ChangeConflict {
-	ids := scopeCIs(ctx, r, tenantID, c)
+	c repo.Change, start, end *time.Time) (repo.ChangeConflict, error) {
+	ids, err := scopeCIs(ctx, r, tenantID, c)
+	if err != nil {
+		return repo.ChangeConflict{}, err
+	}
 	var rep repo.ChangeConflict
 	if len(ids) > 0 && start != nil && end != nil {
 		found, err := r.FindConflicts(ctx, tenantID, c.ID, ids, *start, *end)
 		if err != nil {
-			s.logger.Warn("conflict scan failed", "change", c.Number, "err", err)
-		} else {
-			rep = found
+			return rep, fmt.Errorf("change: conflict scan: %w", err)
 		}
+		rep = found
 	}
 	if start != nil && end != nil {
-		if freezes, err := r.OverlappingFreezeWindows(ctx, tenantID, ids, *start, *end); err == nil {
-			rep.Freezes = freezes
+		freezes, err := r.OverlappingFreezeWindows(ctx, tenantID, ids, *start, *end)
+		if err != nil {
+			return rep, fmt.Errorf("change: freeze scan: %w", err)
 		}
+		rep.Freezes = freezes
 	}
-	return rep
+	return rep, nil
+}
+
+func (s *Service) enforceModelDuration(ctx context.Context, r *repo.ChangeRoutes, tenantID string, c repo.Change, start, end *time.Time) error {
+	if c.ModelID == "" || c.ModelName == "" || start == nil || end == nil {
+		return nil
+	}
+	m, err := r.GetModelByName(ctx, tenantID, c.ModelName)
+	if err != nil {
+		return fmt.Errorf("change: model duration: %w", err)
+	}
+	return scheduleWithin(start, end, m.MaxDurMins)
+}
+
+func scheduleWithin(start, end *time.Time, maxMins int) error {
+	if maxMins <= 0 || start == nil || end == nil {
+		return nil
+	}
+	if end.Sub(*start) > time.Duration(maxMins)*time.Minute {
+		return fmt.Errorf("change: schedule exceeds the model maximum of %d minutes: %w", maxMins, ErrGuard)
+	}
+	return nil
+}
+
+func requireChangeActor(ctx context.Context, c repo.Change, actorID string) error {
+	if authz.Can(ctx, authz.AdminAll) {
+		return nil
+	}
+	if c.CreatedBy != "" && c.CreatedBy == actorID {
+		return nil
+	}
+	if c.OwnerID != nil && *c.OwnerID == actorID {
+		return nil
+	}
+	return fmt.Errorf("change: only the owner may modify %s: %w", c.Number, authz.ErrDenied{})
 }
 
 // --- models + releases ---------------------------------------------------------------------
@@ -1317,10 +1416,7 @@ func emitChange(ctx context.Context, q db.Querier, tenantID string, c repo.Chang
 		"detail":     detail,
 		"recipients": append(append([]string{}, recipients...), dig(c)...),
 	})
-	_, err := q.Exec(ctx, `
-		INSERT INTO outbox_events (tenant_id, aggregate_type, aggregate_id, event_type, payload, headers)
-		VALUES ($1, 'change', $2, $3, $4, '{}'::jsonb)`, tenantID, c.ID, eventType, payload)
-	return err
+	return repo.NewChange(q).InsertOutbox(ctx, tenantID, "change", c.ID, eventType, payload)
 }
 
 // dig adds the owner id to the recipient list (kept separate for readability).

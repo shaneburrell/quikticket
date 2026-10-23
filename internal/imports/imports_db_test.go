@@ -335,6 +335,50 @@ func TestImportTickets(t *testing.T) {
 	}
 }
 
+func TestCellTruncatesOnRunes(t *testing.T) {
+	h := map[string]int{"title": 0}
+	long := strings.Repeat("é", maxCellLen+3)
+	got := cell([]string{long}, h, "title")
+	if len([]rune(got)) != maxCellLen {
+		t.Fatalf("rune length %d", len([]rune(got)))
+	}
+	if strings.ContainsRune(got, '\uFFFD') {
+		t.Fatal("truncated inside a rune")
+	}
+}
+
+func TestImportValidatesAndIsIdempotent(t *testing.T) {
+	e := newEnv(t)
+	dry, err := e.svc.ImportTickets(e.admin, strings.NewReader(
+		"title,type,priority\n"+
+			"ab,incident,low\n"+
+			"Not a real type,widget,low\n"+
+			"A real incident,incident,low\n"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := e.statusByLine(dry)
+	if got[2] != "failed" || got[3] != "failed" || got[4] != "would_create" {
+		t.Fatalf("dry-run verdicts: %+v rows=%+v", got, dry.Rows)
+	}
+	if e.ticketCount() != 0 {
+		t.Fatal("dry run wrote tickets")
+	}
+	live, err := e.svc.ImportTickets(e.admin, strings.NewReader(
+		"title,type\nA real incident,incident\n"), false)
+	if err != nil || e.statusByLine(live)[2] != "created" {
+		t.Fatalf("create: %v %+v", err, live.Rows)
+	}
+	again, err := e.svc.ImportTickets(e.admin, strings.NewReader(
+		"title,type\nA real incident,incident\n"), false)
+	if err != nil || e.statusByLine(again)[2] != "skipped" {
+		t.Fatalf("rerun: %v %+v", err, again.Rows)
+	}
+	if e.ticketCount() != 1 {
+		t.Fatalf("rerun duplicated tickets: %d", e.ticketCount())
+	}
+}
+
 func (e *env) ticketCount() int {
 	e.t.Helper()
 	var n int

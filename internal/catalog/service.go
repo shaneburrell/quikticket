@@ -580,6 +580,28 @@ func (s *Service) Decide(ctx context.Context, ref string, approve bool, comment 
 		if !ok {
 			return fmt.Errorf("catalog: this approval belongs to another approver: %w", repo.ErrNotCandidate)
 		}
+		// Self-approval guard, matching change.Decide: the requester may
+		// approve only a step on which they are the sole candidate. Admins
+		// may override.
+		if approve && req.RequestedBy == a.UserID && !authz.Can(ctx, authz.AdminAll) {
+			var step repo.ApprovalStep
+			for _, st := range req.Steps {
+				if st.State == "active" {
+					step = st
+					break
+				}
+			}
+			cands, err := catalogCandidates(ctx, ar, a.TenantID, step)
+			if err != nil {
+				return err
+			}
+			for _, cand := range cands {
+				if cand != a.UserID {
+					return fmt.Errorf("catalog: the requester cannot approve their own order while other approvers are eligible: %w",
+						repo.ErrNotCandidate)
+				}
+			}
+		}
 		decision := "rejected"
 		if approve {
 			decision = "approved"
@@ -636,6 +658,13 @@ func (s *Service) Decide(ctx context.Context, ref string, approve bool, comment 
 		return nil
 	})
 	return out, outcome, err
+}
+
+func catalogCandidates(ctx context.Context, r *repo.ChangeRoutes, tenantID string, st repo.ApprovalStep) ([]string, error) {
+	if st.ApproverKind == "user" {
+		return []string{st.ApproverRef}, nil
+	}
+	return r.RoleMembers(ctx, tenantID, st.ApproverRef)
 }
 
 // moveRequestTicket walks the parent request ticket along its own workflow

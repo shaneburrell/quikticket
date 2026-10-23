@@ -27,7 +27,7 @@ func (s *Service) Scorecards(ctx context.Context, days int) (repo.ScorecardsOut,
 	if days > 365 {
 		days = 365
 	}
-	to := s.clock().UTC()
+	to := s.now().UTC()
 	from := to.Add(-time.Duration(days) * 24 * time.Hour)
 	r := repo.NewScorecards(db.QuerierFrom(ctx, s.pool))
 	rows, err := r.Scorecards(ctx, a.TenantID, from)

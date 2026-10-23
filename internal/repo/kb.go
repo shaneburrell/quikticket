@@ -45,7 +45,7 @@ func (r *KBRoutes) ListSpaces(ctx context.Context, tenantID string, includePriva
 		FROM kb_spaces s
 		LEFT JOIN kb_articles a ON a.space_id = s.id
 		WHERE s.tenant_id = $1 AND ($2 OR NOT s.is_private)
-		GROUP BY s.id ORDER BY s.name`, tenantID, includePrivate)
+		GROUP BY s.id ORDER BY s.name LIMIT 200`, tenantID, includePrivate)
 	if err != nil {
 		return nil, err
 	}
@@ -287,7 +287,7 @@ func (r *KBRoutes) ArticleVersions(ctx context.Context, tenantID, articleID stri
 	rows, err := r.Q.Query(ctx, `
 		SELECT v.version, v.title, COALESCE(u.display_name, ''), v.change_note, v.created_at
 		FROM kb_article_versions v LEFT JOIN users u ON u.id = v.changed_by
-		WHERE v.tenant_id = $1 AND v.article_id::text = $2 ORDER BY v.version DESC`, tenantID, articleID)
+		WHERE v.tenant_id = $1 AND v.article_id::text = $2 ORDER BY v.version DESC LIMIT 200`, tenantID, articleID)
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +379,7 @@ func (r *KBRoutes) DeadLinks(ctx context.Context, tenantID string) ([]map[string
 		WHERE a.tenant_id = $1 AND a.state = 'published'
 		GROUP BY a.number, a.title, a.id
 		HAVING count(*) FILTER (WHERE c.id IS NULL) > 0
-		ORDER BY a.number`, tenantID)
+		ORDER BY a.number LIMIT 200`, tenantID)
 	if err != nil {
 		return nil, err
 	}

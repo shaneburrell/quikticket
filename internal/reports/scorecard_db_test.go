@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shaneburrell/quikticket/internal/clock"
 	"github.com/shaneburrell/quikticket/internal/repo"
 	"github.com/shaneburrell/quikticket/internal/tickets"
 )
@@ -15,7 +16,7 @@ import (
 func TestScorecards(t *testing.T) {
 	e := newEnv(t)
 	now := time.Date(2026, 10, 12, 9, 0, 0, 0, time.UTC)
-	e.svc.WithClock(func() time.Time { return now })
+	e.svc.WithClock(clock.Fixed{T: now})
 	ctx := e.as("admin")
 
 	mk := func(title string) string {

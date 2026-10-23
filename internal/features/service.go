@@ -8,11 +8,16 @@ package features
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/shaneburrell/quikticket/internal/authz"
+	"github.com/shaneburrell/quikticket/internal/clock"
+	"github.com/shaneburrell/quikticket/internal/db"
 	"github.com/shaneburrell/quikticket/internal/repo"
 	"github.com/shaneburrell/quikticket/internal/tenant"
 )
@@ -43,13 +48,16 @@ type flagDef struct {
 	Key         string
 	Description string
 	Default     bool
+	// Sensitive flags fail closed: a missing actor or a read error must not
+	// return the default-on value.
+	Sensitive bool
 	// GateRoute, when non-empty, is the web surface the flag hides, so clients
 	// can branch on features without hardcoding keys.
 	GateRoute string
 }
 
 var registry = []flagDef{
-	{Key: AISuggestions, Description: "AI assistance surfaces: triage, similar tickets, summaries, article suggestions (embedding + model calls)", Default: true, GateRoute: "/ai"},
+	{Key: AISuggestions, Description: "AI assistance surfaces: triage, similar tickets, summaries, article suggestions (embedding + model calls)", Default: true, Sensitive: true, GateRoute: "/ai"},
 }
 
 // Lookup finds a flag in the registry.
@@ -63,10 +71,29 @@ func Lookup(key string) (flagDef, bool) {
 }
 
 // Service reads and writes per-tenant flag overrides.
-type Service struct{ pool *pgxpool.Pool }
+type Service struct {
+	pool  *pgxpool.Pool
+	clock clock.Clock
+}
 
 // New wires the feature service onto the shared pool.
-func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
+func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool, clock: clock.Real{}} }
+
+// WithClock swaps the clock (tests).
+func (s *Service) WithClock(c clock.Clock) *Service {
+	if c == nil {
+		c = clock.Real{}
+	}
+	s.clock = c
+	return s
+}
+
+func (s *Service) now() time.Time {
+	if s.clock == nil {
+		return clock.Real{}.Now()
+	}
+	return s.clock.Now()
+}
 
 // View is one flag as the caller's tenant sees it: the registry truth merged
 // with whatever the tenant overrode.
@@ -107,19 +134,24 @@ func (s *Service) List(ctx context.Context) ([]View, error) {
 
 // Enabled reports whether a flag is on for the caller's tenant. Services use
 // this at their chokepoints; unknown keys are treated as enabled so a flag
-// removed from code never hard-disables a working feature.
+// removed from code never hard-disables a working feature. Privacy-sensitive
+// flags fail closed: no actor, or a database error, reports the flag off.
 func (s *Service) Enabled(ctx context.Context, key string) bool {
 	f, known := Lookup(key)
 	if !known {
 		return true
 	}
+	fail := f.Default
+	if f.Sensitive {
+		fail = false
+	}
 	a, ok := tenant.FromContext(ctx)
-	if !ok {
-		return f.Default
+	if !ok || a.TenantID == "" {
+		return fail
 	}
 	over, err := repo.NewFeatureFlags(s.pool).ListOverrides(ctx, a.TenantID)
 	if err != nil {
-		return f.Default // fail open to the default on a read error
+		return fail
 	}
 	for _, o := range over {
 		if o.Key == key {
@@ -152,5 +184,19 @@ func (s *Service) Set(ctx context.Context, key string, enabled bool, note string
 	if err := authz.Require(ctx, authz.FeatureManage); err != nil {
 		return err
 	}
-	return repo.NewFeatureFlags(s.pool).UpsertOverride(ctx, a.TenantID, key, enabled, note)
+	return db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		if err := repo.NewFeatureFlags(q).UpsertOverride(ctx, a.TenantID, key, enabled, note); err != nil {
+			return err
+		}
+		detail, err := json.Marshal(map[string]any{"key": key, "enabled": enabled, "note": note})
+		if err != nil {
+			return err
+		}
+		summary := fmt.Sprintf("feature %s enabled=%t", key, enabled)
+		_, err = repo.NewAudit(q).AuditAppend(ctx, a.TenantID, a.UserID, a.Name, "feature.set", "feature_flag", key, summary, detail, s.now())
+		if err != nil {
+			return fmt.Errorf("features: audit: %w", err)
+		}
+		return nil
+	})
 }

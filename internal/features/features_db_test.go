@@ -143,6 +143,36 @@ func TestUnknownKeyRefused(t *testing.T) {
 	}
 }
 
+func TestSensitiveFlagFailsClosed(t *testing.T) {
+	s := New(nil)
+	if s.Enabled(context.Background(), AISuggestions) {
+		t.Fatal("missing actor must not report ai_suggestions on")
+	}
+	e := newEnv(t)
+	ctx, cancel := context.WithCancel(e.admin)
+	cancel()
+	if e.svc.Enabled(ctx, AISuggestions) {
+		t.Fatal("database error must not report ai_suggestions on")
+	}
+}
+
+func TestSetWritesAudit(t *testing.T) {
+	e := newEnv(t)
+	if err := e.svc.Set(e.admin, AISuggestions, false, "off"); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := e.pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM audit_log
+		WHERE tenant_id = $1 AND action = 'feature.set' AND entity = 'feature_flag'`,
+		e.tenantID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("audit rows = %d, want 1", n)
+	}
+}
+
 // The end-to-end refusal lives in internal/ai (gate_test.go): the ai package
 // tests its gate seam with a stub, so neither package imports the other's
 // test code and the import graph stays a DAG.

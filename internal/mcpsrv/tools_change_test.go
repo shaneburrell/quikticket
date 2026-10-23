@@ -3,6 +3,7 @@ package mcpsrv
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // Day-7 parity: everything the change REST surface can do, an agent can do
@@ -26,6 +27,8 @@ func TestMCPChangeAcceptanceFlow(t *testing.T) {
 		"impact":              "low",
 		"implementation_plan": "rotate via automation, restart auth",
 		"backout_plan":        "previous key stays valid 24h",
+		"scheduled_start":     time.Now().UTC().Add(-time.Minute).Format(time.RFC3339),
+		"scheduled_end":       time.Now().UTC().Add(20 * time.Minute).Format(time.RFC3339),
 	}, &changeView{})
 	admin.callTool("change_submit_for_approval", map[string]any{"change": "CHG-1001"}, &changeView{})
 

@@ -12,15 +12,18 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/shaneburrell/quikticket/internal/authz"
+	"github.com/shaneburrell/quikticket/internal/clock"
 	"github.com/shaneburrell/quikticket/internal/config"
 	"github.com/shaneburrell/quikticket/internal/db"
 	"github.com/shaneburrell/quikticket/internal/repo"
 	"github.com/shaneburrell/quikticket/internal/tenant"
+	"github.com/shaneburrell/quikticket/internal/tickets"
 )
 
 var (
@@ -31,14 +34,53 @@ var (
 	ErrGuard    = errors.New("problem: guard failed")
 )
 
+// ticketAPI is the slice of tickets.Service alert automation is allowed to
+// drive. Create and Transition own numbering, the default status, workflow,
+// activity, outbox, routing, and SLA — alert ingest must not insert tickets
+// itself.
+type ticketAPI interface {
+	Create(ctx context.Context, in tickets.CreateInput) (repo.Ticket, error)
+	Transition(ctx context.Context, idOrNumber string, in tickets.TransitionInput) (repo.Ticket, tickets.TransitionView, error)
+}
+
 type Service struct {
-	cfg    *config.Config
-	pool   *pgxpool.Pool
-	logger *slog.Logger
+	cfg     *config.Config
+	pool    *pgxpool.Pool
+	logger  *slog.Logger
+	tickets ticketAPI
+	clock   clock.Clock
 }
 
 func New(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger) *Service {
-	return &Service{cfg: cfg, pool: pool, logger: logger.With("component", "problem")}
+	return &Service{cfg: cfg, pool: pool, logger: logger.With("component", "problem"), clock: clock.Real{}}
+}
+
+// SetTickets installs the shared ticket service (the one with routing and SLA
+// hooks). When unset, alert automation builds a ticket service on the same
+// pool so creates and transitions still go through the workflow.
+func (s *Service) SetTickets(t ticketAPI) { s.tickets = t }
+
+// WithClock swaps the clock (tests).
+func (s *Service) WithClock(c clock.Clock) *Service {
+	if c == nil {
+		c = clock.Real{}
+	}
+	s.clock = c
+	return s
+}
+
+func (s *Service) now() time.Time {
+	if s.clock == nil {
+		return clock.Real{}.Now()
+	}
+	return s.clock.Now()
+}
+
+func (s *Service) ticketSvc() ticketAPI {
+	if s.tickets != nil {
+		return s.tickets
+	}
+	return tickets.New(s.cfg, s.pool, s.logger)
 }
 
 func (s *Service) repo(ctx context.Context) *repo.ProblemRoutes {
@@ -187,7 +229,11 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (repo.Problem, err
 			tickets = append(tickets, tid)
 		}
 		return r.AppendOutbox(ctx, a.TenantID, "problem", p.ID, "problem.created",
-			mustJSON(map[string]any{"number": p.Number, "title": p.Title, "actor": a.UserID}))
+			mustJSON(map[string]any{
+				"id": p.ID, "number": p.Number, "title": p.Title,
+				"actor": a.UserID, "created_by": a.UserID,
+				"owner_id": ownerID, "reporter_id": a.UserID,
+			}))
 	})
 	if err != nil {
 		return repo.Problem{}, refErr(err)
@@ -794,12 +840,16 @@ func (s *Service) IngestAlert(ctx context.Context, in AlertIngestInput) (repo.Mo
 				return rerr
 			}
 			if resolved.TicketID != "" {
-				if err := r.AutoResolveIncidentFromAlert(ctx, a.TenantID, resolved.TicketID, fp); err != nil {
+				if err := s.resolveAlertTicket(ctx, a, resolved.TicketID, fp); err != nil {
 					return err
 				}
 			}
 			out = resolved
 			return nil
+		}
+		prev, perr := r.GetAlertByFingerprint(ctx, a.TenantID, fp)
+		if perr != nil && !errors.Is(perr, repo.ErrAlertNotFound) {
+			return perr
 		}
 		ciID, err := r.ResolveCIRef(ctx, a.TenantID, in.CI)
 		if err != nil {
@@ -816,7 +866,9 @@ func (s *Service) IngestAlert(ctx context.Context, in AlertIngestInput) (repo.Mo
 		if err != nil {
 			return err
 		}
-		// Ensure an open incident ticket is linked (or create one if none exists or previous closed).
+		// Ensure an open incident ticket is linked. A fingerprint that was
+		// auto-resolved inside the dampening window reopens that incident
+		// instead of minting another one.
 		needTicket := alert.TicketID == ""
 		if !needTicket {
 			tStatus, serr := r.TicketStatus(ctx, a.TenantID, alert.TicketID)
@@ -829,12 +881,33 @@ func (s *Service) IngestAlert(ctx context.Context, in AlertIngestInput) (repo.Mo
 				needTicket = true
 			}
 		}
+		if needTicket && s.withinAlertDampening(prev) {
+			cat, cerr := s.ticketCategory(ctx, a.TenantID, prev.TicketID)
+			if cerr != nil {
+				return cerr
+			}
+			if cat == "resolved" {
+				if err := s.reopenAlertTicket(ctx, a, prev.TicketID, fp); err != nil {
+					return err
+				}
+				if alert.TicketID != prev.TicketID {
+					if err := r.AttachAlertTicket(ctx, a.TenantID, alert.ID, prev.TicketID, ciID); err != nil {
+						return err
+					}
+				}
+				alert, err = r.GetAlert(ctx, a.TenantID, alert.ID)
+				if err != nil {
+					return err
+				}
+				needTicket = false
+			}
+		}
 		if needTicket {
-			tid, _, err := r.AutoCreateIncidentForAlert(ctx, a.TenantID, a.UserID, title, in.Description, sev)
+			tkt, err := s.openAlertTicket(ctx, a, title, strings.TrimSpace(in.Description), sev)
 			if err != nil {
 				return err
 			}
-			if err := r.AttachAlertTicket(ctx, a.TenantID, alert.ID, tid, ciID); err != nil {
+			if err := r.AttachAlertTicket(ctx, a.TenantID, alert.ID, tkt.ID, ciID); err != nil {
 				return err
 			}
 			alert, err = r.GetAlert(ctx, a.TenantID, alert.ID)
