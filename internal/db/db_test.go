@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -23,6 +24,13 @@ func adminDSN(t *testing.T) string {
 	return dsn
 }
 
+// scratchPrefix marks every database the migration tests are allowed to destroy.
+const scratchPrefix = "qt_migrate_test_"
+
+// scratchName is per process so parallel worktrees sharing one Postgres server never
+// drop each other's scratch database mid-run.
+func scratchName() string { return fmt.Sprintf("%s%d", scratchPrefix, os.Getpid()) }
+
 // scratchDSN drops and recreates a private database and returns its DSN. It refuses to
 // return anything that still points at the caller's own database: a previous version of
 // this helper silently kept the original database name and wiped dev data.
@@ -38,7 +46,7 @@ func scratchDSN(t *testing.T) string {
 		t.Fatalf("QUIK_DATABASE_URL does not look like a postgres URL: %s", base)
 	}
 
-	const name = "qt_migrate_test"
+	name := scratchName()
 	original := base.Path
 	base.Path = "/" + name
 	scratch := base.String()
@@ -120,7 +128,7 @@ func TestMigrationsUpThenDown(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT current_database()").Scan(&dbname); err != nil {
 		t.Fatal(err)
 	}
-	if dbname != "qt_migrate_test" {
+	if dbname != scratchName() || !strings.HasPrefix(dbname, scratchPrefix) {
 		t.Fatalf("migration tests must run against the scratch database, got %q", dbname)
 	}
 

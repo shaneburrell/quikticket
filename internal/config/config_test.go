@@ -1,11 +1,21 @@
 package config
 
 import (
+	"os"
+	"strings"
 	"testing"
 )
 
+// setenv starts from an empty QUIK_* environment: CI and `make test-db` export
+// QUIK_ENV/QUIK_SESSION_SECRET for the DB suites, which would otherwise leak in here.
 func setenv(t *testing.T, kv map[string]string) {
 	t.Helper()
+	for _, e := range os.Environ() {
+		if k, _, ok := strings.Cut(e, "="); ok && strings.HasPrefix(k, "QUIK_") {
+			t.Setenv(k, "")
+			_ = os.Unsetenv(k)
+		}
+	}
 	t.Setenv("QUIK_DATABASE_URL", "postgres://u:p@localhost:5432/qt")
 	for k, v := range kv {
 		t.Setenv(k, v)

@@ -35,6 +35,29 @@ test: ## Run unit tests
 test-race: ## Run tests with the race detector
 	$(GO) test -race ./...
 
+# Isolated database per worktree on the shared compose Postgres, so parallel branches
+# never migrate, seed or truncate each other's data. The project name is pinned because
+# compose derives it from the directory, which differs in every worktree.
+DB        ?= qt_test
+TEST_DSN  := postgres://quikticket:quikticket@localhost:5433/$(DB)?sslmode=disable
+TEST_ENV  := QUIK_DATABASE_URL='$(TEST_DSN)' QUIK_ENV=test QUIK_SESSION_SECRET=test-session-secret-0123456789abcdef
+RACE      ?= -race
+DBPSQL    := $(COMPOSE) -p quikticket exec -T db psql -U quikticket -d postgres -v ON_ERROR_STOP=1
+
+.PHONY: test-db test-db-reset
+test-db: ## DB-backed tests on an isolated database: make test-db DB=qt_<name> [RACE=]
+	@[[ "$(DB)" =~ ^qt_[a-z0-9_]+$$ ]] || { echo "DB must match qt_[a-z0-9_]+ (got $(DB))"; exit 1; }
+	@$(DBPSQL) -tAc "SELECT 1 FROM pg_database WHERE datname = '$(DB)'" | grep -q 1 \
+	  || $(DBPSQL) -c "CREATE DATABASE $(DB) OWNER quikticket"
+	CGO_ENABLED=0 $(GO) build -o bin/quikticket ./cmd/quikticket
+	$(TEST_ENV) bin/quikticket migrate up
+	$(TEST_ENV) bin/quikticket seed
+	$(TEST_ENV) $(GO) test $(RACE) -p 1 -count=1 ./...
+
+test-db-reset: ## Drop the isolated test database (DB=qt_<name>) so the next test-db starts clean
+	@[[ "$(DB)" =~ ^qt_[a-z0-9_]+$$ ]] || { echo "DB must match qt_[a-z0-9_]+ (got $(DB))"; exit 1; }
+	$(DBPSQL) -c "DROP DATABASE IF EXISTS $(DB) WITH (FORCE)"
+
 .PHONY: vet
 vet: ## go vet
 	$(GO) vet ./...
