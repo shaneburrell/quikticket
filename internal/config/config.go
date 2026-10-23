@@ -75,8 +75,8 @@ type Config struct {
 		Driver string // local | s3
 		Dir    string
 		S3     struct {
-			Bucket, Region, Endpoint, AccessKey, SecretKey string
-			UsePathStyle                                   bool
+			Bucket, Region, Endpoint, AccessKey, SecretKey, Prefix string
+			UsePathStyle                                           bool
 		}
 	}
 	// LLM is the optional AI provider used for search/triage features.
@@ -321,7 +321,10 @@ func Load() (*Config, error) {
 	c.Storage.S3.Endpoint = os.Getenv("QUIK_S3_ENDPOINT")
 	c.Storage.S3.AccessKey = os.Getenv("QUIK_S3_ACCESS_KEY")
 	c.Storage.S3.SecretKey = os.Getenv("QUIK_S3_SECRET_KEY")
-	c.Storage.S3.UsePathStyle = boolOr(os.Getenv("QUIK_S3_PATH_STYLE"), true)
+	// Path-style is off unless asked: AWS buckets created after 2020 reject
+	// path-style URLs. MinIO (compose s3 profile) sets QUIK_S3_PATH_STYLE=true.
+	c.Storage.S3.UsePathStyle = boolOr(os.Getenv("QUIK_S3_PATH_STYLE"), false)
+	c.Storage.S3.Prefix = strings.Trim(strings.TrimSpace(os.Getenv("QUIK_S3_PREFIX")), "/")
 
 	c.LLM.BaseURL = os.Getenv("QUIK_LLM_BASE_URL")
 	c.LLM.APIKey = os.Getenv("QUIK_LLM_API_KEY")

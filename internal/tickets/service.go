@@ -114,13 +114,23 @@ func (s *Service) SetRouter(h RoutingHook) { s.router = h }
 // New builds the ticket service.
 func New(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger) *Service {
 	s := &Service{cfg: cfg, pool: pool, log: logger, clk: clock.Real{}}
-	if cfg.Storage.Driver == "local" && cfg.Storage.Dir != "" {
-		if d, err := storage.NewLocal(cfg.Storage.Dir); err == nil {
-			s.store = d
-		} else {
+	d, err := storage.Open(cfg)
+	if err != nil {
+		// S3 must stop the process. A nil store would keep serving and fail
+		// every upload with ErrNoStorage. New's signature stays the same so
+		// cli and the other callers do not change.
+		if strings.EqualFold(cfg.Storage.Driver, "s3") {
+			if logger != nil {
+				logger.Error("tickets: attachment storage", "err", err)
+			}
+			panic(fmt.Errorf("tickets: attachment storage: %w", err))
+		}
+		if cfg.Storage.Driver == "local" && cfg.Storage.Dir != "" {
 			logger.Warn("tickets: attachment storage unavailable", "err", err)
 		}
+		return s
 	}
+	s.store = d
 	return s
 }
 
