@@ -114,7 +114,8 @@ APP_SECRET=$(find_app_secret)
 [ -n "$APP_SECRET" ] || { echo "no CNPG app secret found" >&2; exit 1; }
 DB_USER=$(kubectl -n "$NS" get secret "$APP_SECRET" -o jsonpath='{.data.username}' | base64 -d)
 DB_PASS=$(kubectl -n "$NS" get secret "$APP_SECRET" -o jsonpath='{.data.password}' | base64 -d)
-DSN="postgres://${DB_USER}:${DB_PASS}@quikticket-pg-rw.${NS}.svc.cluster.local:5432/quikticket?sslmode=disable"
+# require encrypts. Prod DSNs use verify-full plus the CNPG CA (docs/DEPLOY_K8S.md).
+DSN="postgres://${DB_USER}:${DB_PASS}@quikticket-pg-rw.${NS}.svc.cluster.local:5432/quikticket?sslmode=require"
 say "DSN resolved from secret ${APP_SECRET} (user ${DB_USER}) via quikticket-pg-rw"
 
 # Keep a stable session secret across upgrades.
@@ -147,7 +148,7 @@ SEED_URL="$DSN"
 if kubectl -n "$NS" get secret quikticket-pg-superuser >/dev/null 2>&1; then
   su_user=$(kubectl -n "$NS" get secret quikticket-pg-superuser -o jsonpath='{.data.username}' | base64 -d)
   su_pass=$(kubectl -n "$NS" get secret quikticket-pg-superuser -o jsonpath='{.data.password}' | base64 -d)
-  SEED_URL="postgres://${su_user}:${su_pass}@quikticket-pg-rw.${NS}.svc.cluster.local:5432/quikticket?sslmode=disable"
+  SEED_URL="postgres://${su_user}:${su_pass}@quikticket-pg-rw.${NS}.svc.cluster.local:5432/quikticket?sslmode=require"
 fi
 kubectl -n "$NS" delete job qt-seed --ignore-not-found >/dev/null
 kubectl apply -f - <<EOF

@@ -1,3 +1,4 @@
+{{- if eq (include "quikticket.wantApp" .) "true" }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -20,6 +21,7 @@ spec:
       {{- include "quikticket.imagePullSecrets" . | nindent 6 }}
       securityContext:
         {{- toYaml .Values.webPodSecurityContext | nindent 8 }}
+      {{- include "quikticket.scheduling" (dict "root" . "component" "web") | nindent 6 }}
       containers:
         - name: web
           image: {{ include "quikticket.webImage" . }}
@@ -27,6 +29,8 @@ spec:
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           env:
+            # web.trustedOrigins is not a runtime env. Kit bakes
+            # PUBLIC_WEB_TRUSTED_ORIGINS at image build; see NOTES.txt.
             # SSR hops (server-side apiGet) stay inside the cluster…
             - name: QUIK_API_URL
               value: http://{{ include "quikticket.fullname" . }}-api:{{ .Values.service.apiPort }}
@@ -70,3 +74,4 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+{{- end }}

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Backup the compose database with pg_dump (custom format: parallel restore,
-# selective restore, compression built in). Written for the local compose
-# stack; the same commands run against any Postgres the operator can reach —
-# see docs/RUNBOOK.md for Kubernetes/cron and WAL-G continuous archiving.
+# selective restore, compression built in). Local/compose only.
+# Production backups are CloudNativePG Barman (the chart's ScheduledBackup),
+# restored with CNPG point-in-time recovery. This script is not that path,
+# and it does not include attachment objects. See docs/RUNBOOK.md.
 #
 #   scripts/backup.sh [outdir]        default outdir: ./backups
 #

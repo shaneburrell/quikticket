@@ -1,3 +1,4 @@
+{{- if eq (include "quikticket.wantApp" .) "true" }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -12,6 +13,11 @@ spec:
     - name: http
       port: {{ .Values.service.apiPort }}
       targetPort: http
+    {{- if .Values.metrics.enabled }}
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+    {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -80,4 +86,5 @@ spec:
             backend: {service: {name: {{ include "quikticket.fullname" $ }}-web, port: {name: http}}}
           {{- end }}
     {{- end }}
+{{- end }}
 {{- end }}

@@ -7,9 +7,9 @@ on:
   pull_request:
     branches: [main]
 
+# packages:write is granted only on the image job. Other jobs stay read-only.
 permissions:
   contents: read
-  packages: write
 
 jobs:
   go-lint-and-vuln:
@@ -113,6 +113,22 @@ jobs:
       - name: Build production bundle
         run: npm run build
 
+      - name: Audit npm dependencies
+        # high and critical fail the job. moderate stays a report.
+        run: npm audit --audit-level=high
+
+  dependency-review:
+    name: Dependency Review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+
   e2e:
     name: Smoke & Playwright E2E (Chromium + Firefox)
     runs-on: ubuntu-latest
@@ -155,10 +171,15 @@ jobs:
         run: docker compose down -v --remove-orphans
 
   release-images:
-    name: Publish Release Images to GHCR
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Publish, Scan, and Sign Images
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     needs: [go-lint-and-vuln, go-test, web-check, e2e]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -170,27 +191,114 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Image tags
+        id: tags
+        run: |
+          {
+            echo "api<<EOF"
+            echo "ghcr.io/${GITHUB_REPOSITORY}/api:${GITHUB_SHA}"
+            echo "ghcr.io/${GITHUB_REPOSITORY}/api:${GITHUB_REF_NAME}"
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "ghcr.io/${GITHUB_REPOSITORY}/api:latest"
+            fi
+            echo "EOF"
+            echo "web<<EOF"
+            echo "ghcr.io/${GITHUB_REPOSITORY}/web:${GITHUB_SHA}"
+            echo "ghcr.io/${GITHUB_REPOSITORY}/web:${GITHUB_REF_NAME}"
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "ghcr.io/${GITHUB_REPOSITORY}/web:latest"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build and push API/worker image
+        id: api
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true
+          sbom: true
+          provenance: true
           build-args: |
             VERSION=${{ github.ref_name }}
             COMMIT=${{ github.sha }}
-          tags: |
-            ghcr.io/${{ github.repository }}/api:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}/api:latest
+          tags: ${{ steps.tags.outputs.api }}
           cache-from: type=gha,scope=api
           cache-to: type=gha,scope=api,mode=max
 
       - name: Build and push Web image
+        id: web
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./web
           push: true
-          tags: |
-            ghcr.io/${{ github.repository }}/web:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}/web:latest
+          sbom: true
+          provenance: true
+          # Kit bakes CSRF trusted origins at build. Chart value web.trustedOrigins
+          # is not a runtime env. Set the repository variable to override; the
+          # default matches prod and staging HTTPS origins. Empty is correct
+          # for a TLS-only site (adapter-node treats https as self).
+          build-args: |
+            PUBLIC_WEB_TRUSTED_ORIGINS=${{ vars.PUBLIC_WEB_TRUSTED_ORIGINS || 'https://quikticket.example.com,https://staging.quikticket.example.com' }}
+          tags: ${{ steps.tags.outputs.web }}
           cache-from: type=gha,scope=web
           cache-to: type=gha,scope=web,mode=max
+
+      - name: Scan API image (CRITICAL fails)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ghcr.io/${{ github.repository }}/api:${{ github.sha }}
+          format: table
+          severity: CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+
+      - name: Report HIGH API findings
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ghcr.io/${{ github.repository }}/api:${{ github.sha }}
+          format: table
+          severity: HIGH
+          exit-code: "0"
+          ignore-unfixed: true
+
+      - name: Scan Web image (CRITICAL fails)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ghcr.io/${{ github.repository }}/web:${{ github.sha }}
+          format: table
+          severity: CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+
+      - name: Report HIGH Web findings
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ghcr.io/${{ github.repository }}/web:${{ github.sha }}
+          format: table
+          severity: HIGH
+          exit-code: "0"
+          ignore-unfixed: true
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        with:
+          cosign-release: v2.6.5
+
+      - name: Sign images
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          if [ -z "${COSIGN_PRIVATE_KEY}" ]; then
+            echo "cosign: signing secret COSIGN_PRIVATE_KEY is absent; skipping image signatures so forks and unsigned repositories still pass."
+            exit 0
+          fi
+          umask 077
+          keyfile="$(mktemp)"
+          trap 'rm -f "$keyfile"' EXIT
+          printf '%s\n' "$COSIGN_PRIVATE_KEY" > "$keyfile"
+          cosign sign --yes --key "$keyfile" \
+            "ghcr.io/${GITHUB_REPOSITORY}/api@${{ steps.api.outputs.digest }}"
+          cosign sign --yes --key "$keyfile" \
+            "ghcr.io/${GITHUB_REPOSITORY}/web@${{ steps.web.outputs.digest }}"

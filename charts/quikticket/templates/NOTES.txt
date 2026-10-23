@@ -1,4 +1,17 @@
+{{- $install := default "all" .Values.install -}}
+{{- if and (ne $install "all") (ne $install "database") (ne $install "app") -}}
+{{- fail (printf "install must be all, database, or app (got %s)" $install) -}}
+{{- end -}}
 quikticket released as {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
+
+Images (empty tag → Chart.appVersion {{ .Chart.AppVersion }}, never :latest):
+  api  {{ include "quikticket.apiImage" . }}
+  web  {{ include "quikticket.webImage" . }}
+Release deploys set image.tag and webImage.tag to the published git tag.
+
+Web CSRF trusted origins are baked at image build, not read from the chart at runtime:
+  docker build --build-arg PUBLIC_WEB_TRUSTED_ORIGINS={{ .Values.web.trustedOrigins | quote }} -f web/Dockerfile web
+Kit ignores a runtime PUBLIC_WEB_TRUSTED_ORIGINS. HTTPS sites may pass an empty list.
 
 {{- if .Values.ingress.enabled }}
 URL:   https://{{ (index .Values.ingress.hosts 0).host }}
@@ -9,4 +22,12 @@ Watch: kubectl -n {{ .Release.Namespace }} rollout status deploy -l app.kubernet
 {{- if not .Values.migrations.enabled }}
 
 WARNING: migrations are disabled. The schema must already match the image.
+{{- end }}
+{{- if and .Values.postgres.cnpg.enabled .Values.migrations.enabled (eq $install "all") }}
+
+A same-release install that also creates CloudNativePG cannot migrate before Postgres exists. Use the two Argo applications (install=database, then install=app) or scripts/ephemeral.sh. Point QUIK_DATABASE_URL at the CNPG -rw service, not the transaction pooler.
+{{- end }}
+{{- if not (or .Values.secret.create .Values.secret.existingSecret) }}
+
+The app expects Secret {{ include "quikticket.secretName" . }} (QUIK_DATABASE_URL on the -rw service, QUIK_SESSION_SECRET). Set secret.existingSecret or secret.create.
 {{- end }}

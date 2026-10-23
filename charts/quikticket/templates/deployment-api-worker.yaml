@@ -1,4 +1,9 @@
+{{- if eq (include "quikticket.wantApp" .) "true" }}
 {{- $fullName := include "quikticket.fullname" . -}}
+{{- $apiDB := "direct" -}}
+{{- if and .Values.postgres.cnpg.pooler.enabled .Values.postgres.cnpg.pooler.appUsesPool }}
+{{- $apiDB = "pool" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -26,6 +31,7 @@ spec:
       {{- include "quikticket.imagePullSecrets" . | nindent 6 }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- include "quikticket.scheduling" (dict "root" . "component" "api") | nindent 6 }}
       containers:
         - name: api
           image: {{ include "quikticket.apiImage" . }}
@@ -34,12 +40,25 @@ spec:
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           env:
-            {{- include "quikticket.appEnv" . | nindent 12 }}
+            {{- include "quikticket.appEnv" (dict "root" . "role" $apiDB) | nindent 12 }}
             - name: QUIK_WORKER_ENABLED
               value: {{ .Values.config.worker.enabled | quote }}
+            {{- if .Values.metrics.enabled }}
+            - name: QUIK_METRICS_ADDR
+              value: ":{{ .Values.metrics.port }}"
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.service.apiPort }}
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+            {{- end }}
+          startupProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
           readinessProbe:
             httpGet: {path: /readyz, port: http}
             periodSeconds: 3
@@ -47,6 +66,8 @@ spec:
           livenessProbe:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
           {{- if eq .Values.config.storage.driver "local" }}
           volumeMounts:
             - name: attachments
@@ -89,17 +110,25 @@ spec:
       {{- include "quikticket.imagePullSecrets" . | nindent 6 }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- include "quikticket.scheduling" (dict "root" . "component" "worker") | nindent 6 }}
       containers:
         - name: worker
           # Same image as the api — the role is the subcommand. Leadership is a
-          # Postgres advisory lock, so any replica count is safe; only one ticks.
+          # Postgres advisory lock on the direct -rw DSN, so any replica count
+          # is safe; only one ticks. The transaction pooler is not this DSN.
           image: {{ include "quikticket.apiImage" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["worker"]
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           env:
-            {{- include "quikticket.appEnv" . | nindent 12 }}
+            {{- include "quikticket.appEnv" (dict "root" . "role" "direct") | nindent 12 }}
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/quikticket", "version"]
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
           volumeMounts:
             - {name: tmp, mountPath: /tmp}
           {{- if eq .Values.config.storage.driver "local" }}
@@ -115,4 +144,5 @@ spec:
         - name: attachments
           emptyDir: {}
         {{- end }}
+{{- end }}
 {{- end }}
