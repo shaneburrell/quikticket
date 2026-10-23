@@ -14,20 +14,24 @@ import (
 
 // Config is the fully resolved application configuration.
 type Config struct {
-	Env           string // dev | staging | prod
-	LogLevel      string // debug | info | warn | error
-	LogFormat     string // json | text
-	HTTPAddr      string
-	PublicURL     string
-	MetricsAddr   string
-	DatabaseURL   string
-	DBMaxConns    int32
-	AutoMigrate   bool
-	SessionSecret string
-	Worker        struct {
-		Enabled   bool
-		Interval  time.Duration
-		BatchSize int
+	Env              string // dev | staging | prod
+	LogLevel         string // debug | info | warn | error
+	LogFormat        string // json | text
+	HTTPAddr         string
+	PublicURL        string
+	MetricsAddr      string
+	DatabaseURL      string
+	DBMaxConns       int32
+	StatementTimeout time.Duration
+	IdleInTxTimeout  time.Duration
+	AutoMigrate      bool
+	SessionSecret    string
+	Worker           struct {
+		Enabled      bool
+		Interval     time.Duration
+		BatchSize    int
+		JobTimeout   time.Duration
+		DrainTimeout time.Duration
 	}
 	Bootstrap struct {
 		TenantSlug        string
@@ -153,6 +157,22 @@ type Config struct {
 		// them (recording a chain anchor as it goes). 0 means keep forever.
 		RetentionDays int
 	}
+	// Retention is the worker sweep for operational tables. A zero duration
+	// keeps that table forever. Batch is the per-statement delete size.
+	Retention struct {
+		Batch                  int
+		Outbox                 time.Duration
+		Notifications          time.Duration
+		NotificationDeliveries time.Duration
+		WebhookDeliveries      time.Duration
+		Sessions               time.Duration
+		MCPToolCalls           time.Duration
+		RuleExecutions         time.Duration
+		AutomationRuns         time.Duration
+		KBViews                time.Duration
+		EmailIngestions        time.Duration
+		Idempotency            time.Duration
+	}
 }
 
 // Load reads configuration from the environment and applies sane defaults for local
@@ -166,8 +186,10 @@ func Load() (*Config, error) {
 		PublicURL:   strOr(os.Getenv("QUIK_PUBLIC_URL"), "http://localhost:8080"),
 		MetricsAddr: os.Getenv("QUIK_METRICS_ADDR"),
 		DatabaseURL: os.Getenv("QUIK_DATABASE_URL"),
-		AutoMigrate: boolOr(os.Getenv("QUIK_AUTO_MIGRATE"), true),
 	}
+	// dev migrates on boot so `docker compose up` needs no extra step.
+	// Everywhere else a deploy hook runs `quikticket migrate` on its own.
+	c.AutoMigrate = boolOr(os.Getenv("QUIK_AUTO_MIGRATE"), c.Env == "dev")
 	if c.DatabaseURL == "" {
 		return nil, fmt.Errorf("QUIK_DATABASE_URL is required")
 	}
@@ -194,6 +216,99 @@ func Load() (*Config, error) {
 		return nil, err
 	} else {
 		c.Worker.BatchSize = n
+	}
+	loadDur := func(key string, def time.Duration) (time.Duration, error) {
+		d, err := durOr(os.Getenv(key), def)
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", key, err)
+		}
+		if d < 0 {
+			return 0, fmt.Errorf("%s must not be negative", key)
+		}
+		return d, nil
+	}
+	if d, err := loadDur("QUIK_DB_STATEMENT_TIMEOUT", 60*time.Second); err != nil {
+		return nil, err
+	} else {
+		c.StatementTimeout = d
+	}
+	if d, err := loadDur("QUIK_DB_IDLE_IN_TX_TIMEOUT", 60*time.Second); err != nil {
+		return nil, err
+	} else {
+		c.IdleInTxTimeout = d
+	}
+	if d, err := loadDur("QUIK_WORKER_JOB_TIMEOUT", 30*time.Second); err != nil {
+		return nil, err
+	} else {
+		c.Worker.JobTimeout = d
+	}
+	if d, err := loadDur("QUIK_WORKER_DRAIN_TIMEOUT", 60*time.Second); err != nil {
+		return nil, err
+	} else {
+		c.Worker.DrainTimeout = d
+	}
+	day := 24 * time.Hour
+	if n, err := intOr(os.Getenv("QUIK_RETENTION_BATCH"), 1000); err != nil {
+		return nil, fmt.Errorf("QUIK_RETENTION_BATCH: %w", err)
+	} else if n > 0 {
+		c.Retention.Batch = n
+	} else {
+		c.Retention.Batch = 1000
+	}
+	if d, err := loadDur("QUIK_RETENTION_OUTBOX", 14*day); err != nil {
+		return nil, err
+	} else {
+		c.Retention.Outbox = d
+	}
+	if d, err := loadDur("QUIK_RETENTION_NOTIFICATIONS", 90*day); err != nil {
+		return nil, err
+	} else {
+		c.Retention.Notifications = d
+	}
+	if d, err := loadDur("QUIK_RETENTION_NOTIFICATION_DELIVERIES", 30*day); err != nil {
+		return nil, err
+	} else {
+		c.Retention.NotificationDeliveries = d
+	}
+	if d, err := loadDur("QUIK_RETENTION_WEBHOOK_DELIVERIES", 30*day); err != nil {
+		return nil, err
+	} else {
+		c.Retention.WebhookDeliveries = d
+	}
+	if d, err := loadDur("QUIK_RETENTION_SESSIONS", 7*day); err != nil {
+		return nil, err
+	} else {
+		c.Retention.Sessions = d
+	}
+	if d, err := loadDur("QUIK_RETENTION_MCP_TOOL_CALLS", 30*day); err != nil {
+		return nil, err
+	} else {
+		c.Retention.MCPToolCalls = d
+	}
+	if d, err := loadDur("QUIK_RETENTION_RULE_EXECUTIONS", 30*day); err != nil {
+		return nil, err
+	} else {
+		c.Retention.RuleExecutions = d
+	}
+	if d, err := loadDur("QUIK_RETENTION_AUTOMATION_RUNS", 90*day); err != nil {
+		return nil, err
+	} else {
+		c.Retention.AutomationRuns = d
+	}
+	if d, err := loadDur("QUIK_RETENTION_KB_VIEWS", 90*day); err != nil {
+		return nil, err
+	} else {
+		c.Retention.KBViews = d
+	}
+	if d, err := loadDur("QUIK_RETENTION_EMAIL_INGESTIONS", 90*day); err != nil {
+		return nil, err
+	} else {
+		c.Retention.EmailIngestions = d
+	}
+	if d, err := loadDur("QUIK_RETENTION_IDEMPOTENCY", 24*time.Hour); err != nil {
+		return nil, err
+	} else {
+		c.Retention.Idempotency = d
 	}
 
 	c.SMTP.Host = strings.TrimSpace(os.Getenv("QUIK_SMTP_HOST"))

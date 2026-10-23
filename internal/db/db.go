@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -44,6 +45,15 @@ func Open(ctx context.Context, cfg *config.Config) (*pgxpool.Pool, error) {
 	pc.HealthCheckPeriod = 30 * time.Second
 	pc.ConnConfig.RuntimeParams["application_name"] = "quikticket"
 	pc.ConnConfig.RuntimeParams["timezone"] = "UTC"
+	// Startup parameters are milliseconds when no unit is given. A disconnected
+	// client must not leave a transaction open, and a runaway statement must
+	// not hold a pool connection. Zero leaves the server default in place.
+	if cfg.StatementTimeout > 0 {
+		pc.ConnConfig.RuntimeParams["statement_timeout"] = strconv.FormatInt(cfg.StatementTimeout.Milliseconds(), 10)
+	}
+	if cfg.IdleInTxTimeout > 0 {
+		pc.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = strconv.FormatInt(cfg.IdleInTxTimeout.Milliseconds(), 10)
+	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, pc)
 	if err != nil {

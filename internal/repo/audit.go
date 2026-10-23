@@ -333,37 +333,79 @@ func (r *AuditRoutes) AuditAnchor(ctx context.Context, tenantID string) (lastDel
 	return lastDeletedHash, purgedBefore, err
 }
 
-// AuditPurgeBefore is the retention executor: it records the anchor row,
-// then removes the aged rows behind the app.audit_purge switch the immutability
-// trigger demands. Must run inside a transaction (RunInTenantTx).
+// auditPurgeBatch bounds one DELETE. The whole purge still commits in the
+// caller's transaction so the receipt matches the rows that vanished.
+const auditPurgeBatch = 500
+
+// AuditPurgeBefore is the retention executor. The anchor is the highest seq
+// strictly below the first row still inside the retention window (or the
+// highest seq at all, when every row is old). Deletes are `seq <= anchor`,
+// in batches, never `occurred_at < cutoff`: seq is the chain order, and a
+// clock-skewed occurred_at must not punch a hole in the middle of it.
+// Must run inside a transaction (RunInTenantTx) so the immutability trigger
+// sees app.audit_purge and the receipt commits with the deletes.
 func (r *AuditRoutes) AuditPurgeBefore(ctx context.Context, tenantID string, cutoff time.Time) (int64, error) {
-	var hash []byte
-	err := r.Q.QueryRow(ctx, `
-		SELECT row_hash FROM audit_log WHERE tenant_id = $1::uuid AND occurred_at < $2
-		ORDER BY occurred_at DESC, id DESC LIMIT 1`, tenantID, cutoff).Scan(&hash)
-	empty := errors.Is(err, pgx.ErrNoRows)
-	if err != nil && !empty {
+	var boundary *int64
+	if err := r.Q.QueryRow(ctx, `
+		SELECT min(seq) FROM audit_log
+		WHERE tenant_id = $1::uuid AND occurred_at >= $2`, tenantID, cutoff).Scan(&boundary); err != nil {
 		return 0, err
 	}
-	if empty {
+
+	var anchorSeq int64
+	var hash []byte
+	var err error
+	if boundary == nil {
+		err = r.Q.QueryRow(ctx, `
+			SELECT seq, row_hash FROM audit_log
+			WHERE tenant_id = $1::uuid
+			ORDER BY seq DESC
+			LIMIT 1`, tenantID).Scan(&anchorSeq, &hash)
+	} else {
+		err = r.Q.QueryRow(ctx, `
+			SELECT seq, row_hash FROM audit_log
+			WHERE tenant_id = $1::uuid AND seq < $2
+			ORDER BY seq DESC
+			LIMIT 1`, tenantID, *boundary).Scan(&anchorSeq, &hash)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, nil
 	}
-	if _, err := r.Q.Exec(ctx, `SET LOCAL app.audit_purge = 'on'`); err != nil {
-		return 0, err
-	}
-	tag, err := r.Q.Exec(ctx, `DELETE FROM audit_log WHERE tenant_id = $1::uuid AND occurred_at < $2`, tenantID, cutoff)
 	if err != nil {
 		return 0, err
 	}
-	if tag.RowsAffected() == 0 {
+
+	if _, err := r.Q.Exec(ctx, `SET LOCAL app.audit_purge = 'on'`); err != nil {
+		return 0, err
+	}
+	var total int64
+	for {
+		tag, err := r.Q.Exec(ctx, `
+			DELETE FROM audit_log
+			WHERE id IN (
+				SELECT id FROM audit_log
+				WHERE tenant_id = $1::uuid AND seq <= $2
+				ORDER BY seq
+				LIMIT $3
+			)`, tenantID, anchorSeq, auditPurgeBatch)
+		if err != nil {
+			return total, err
+		}
+		n := tag.RowsAffected()
+		total += n
+		if n == 0 || n < auditPurgeBatch {
+			break
+		}
+	}
+	if total == 0 {
 		return 0, nil
 	}
 	if _, err := r.Q.Exec(ctx, `
 		INSERT INTO audit_purges (tenant_id, purged_before, purged_rows, last_deleted_hash)
-		VALUES ($1, $2, $3, $4)`, tenantID, cutoff, tag.RowsAffected(), hash); err != nil {
+		VALUES ($1, $2, $3, $4)`, tenantID, cutoff, total, hash); err != nil {
 		return 0, err
 	}
-	return tag.RowsAffected(), nil
+	return total, nil
 }
 
 // AuditTenantsWithTrail lists tenants that have a chain to purge (worker).

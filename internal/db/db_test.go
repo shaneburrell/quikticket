@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pressly/goose/v3"
 
 	"github.com/shaneburrell/quikticket/internal/config"
@@ -771,3 +773,198 @@ func TestErrorHelpers(t *testing.T) {
 }
 
 func errNoRowsForTest() error { return pgx.ErrNoRows }
+
+// TestWS2MigrationsUpDown covers 0032 and anything after it. TestMigrationsUpThenDown
+// rewinds to 0031 on purpose and must not grow a hardcoded newest version; this
+// test reads the applied version and walks down to that same fixed point.
+func TestWS2MigrationsUpDown(t *testing.T) {
+	ctx := context.Background()
+	cfg := cfgFor(t, scratchDSN(t))
+	if err := Migrate(ctx, cfg, "up"); err != nil {
+		t.Fatalf("migrate up: %v", err)
+	}
+	pool, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	var dbname string
+	if err := pool.QueryRow(ctx, "SELECT current_database()").Scan(&dbname); err != nil {
+		t.Fatal(err)
+	}
+	if dbname != scratchName() || !strings.HasPrefix(dbname, scratchPrefix) {
+		t.Fatalf("migration tests must run against the scratch database, got %q", dbname)
+	}
+
+	body, err := fs.ReadFile(migrationsFS, "migrations/0032_rls_fail_closed.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.ToLower(string(body)), "password") {
+		t.Fatal("0032 must not bake a password into SQL")
+	}
+
+	assertWS2Up(t, ctx, pool)
+
+	for {
+		v := appliedVersion(t, ctx, pool)
+		if v <= 31 {
+			break
+		}
+		if err := Migrate(ctx, cfg, "down"); err != nil {
+			t.Fatalf("migrate down from %d: %v", v, err)
+		}
+		switch v {
+		case 35:
+			var def string
+			if err := pool.QueryRow(ctx, `
+				SELECT pg_get_triggerdef(oid) FROM pg_trigger
+				WHERE tgname = 'tickets_search_trigger' AND NOT tgisinternal`).Scan(&def); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(def, "UPDATE OF") {
+				t.Fatalf("down 0035 left a column-specific search trigger: %s", def)
+			}
+		case 34:
+			var n int
+			if err := pool.QueryRow(ctx, `
+				SELECT count(*) FROM pg_indexes
+				WHERE indexname IN (
+					'tickets_opened_by_idx','tickets_resolved_by_idx','tickets_closed_by_idx',
+					'ticket_comments_author_idx','ticket_activities_actor_idx',
+					'notification_deliveries_user_idx')`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n != 0 {
+				t.Errorf("down 0034 left %d fk indexes", n)
+			}
+		case 33:
+			var n int
+			if err := pool.QueryRow(ctx, `
+				SELECT count(*) FROM pg_indexes
+				WHERE indexname IN (
+					'outbox_events_pending_created_idx','outbox_events_processed_idx','outbox_events_dead_idx')`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n != 0 {
+				t.Errorf("down 0033 left %d outbox indexes", n)
+			}
+		case 32:
+			var groups int
+			if err := pool.QueryRow(ctx, `
+				SELECT count(*) FROM pg_policies
+				WHERE tablename IN ('groups','group_members') AND policyname = 'tenant_isolation'`).Scan(&groups); err != nil {
+				t.Fatal(err)
+			}
+			if groups != 0 {
+				t.Errorf("down 0032 left %d policies on groups", groups)
+			}
+			var closed int
+			if err := pool.QueryRow(ctx, `
+				SELECT count(*) FROM pg_policy p
+				JOIN pg_class c ON c.oid = p.polrelid
+				WHERE p.polname = 'tenant_isolation'
+				  AND pg_get_expr(p.polqual, c.oid) ILIKE '%THEN false%'`).Scan(&closed); err != nil {
+				t.Fatal(err)
+			}
+			if closed != 0 {
+				t.Errorf("down 0032 left %d fail-closed policies; 0014 is fail-open", closed)
+			}
+		}
+	}
+
+	if err := Migrate(ctx, cfg, "up"); err != nil {
+		t.Fatalf("migrate up after down: %v", err)
+	}
+	assertWS2Up(t, ctx, pool)
+}
+
+func appliedVersion(t *testing.T, ctx context.Context, pool *pgxpool.Pool) int64 {
+	t.Helper()
+	var v int64
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied`).Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func assertWS2Up(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	var closed, open int
+	if err := pool.QueryRow(ctx, `
+		SELECT
+			count(*) FILTER (WHERE pg_get_expr(p.polqual, c.oid) ILIKE '%THEN false%'),
+			count(*) FILTER (WHERE pg_get_expr(p.polqual, c.oid) ILIKE '%THEN true%')
+		FROM pg_policy p
+		JOIN pg_class c ON c.oid = p.polrelid
+		WHERE p.polname = 'tenant_isolation'`).Scan(&closed, &open); err != nil {
+		t.Fatal(err)
+	}
+	if open != 0 || closed == 0 {
+		t.Fatalf("tenant_isolation after up: closed=%d open=%d", closed, open)
+	}
+	var groupsForced bool
+	if err := pool.QueryRow(ctx, `
+		SELECT bool_and(c.relrowsecurity AND c.relforcerowsecurity)
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relname IN ('groups','group_members')`).Scan(&groupsForced); err != nil {
+		t.Fatal(err)
+	}
+	if !groupsForced {
+		t.Fatal("groups and group_members must FORCE row level security")
+	}
+	var appLogin, workerBypass bool
+	if err := pool.QueryRow(ctx, `
+		SELECT
+			(SELECT rolcanlogin FROM pg_roles WHERE rolname = 'quikticket_app'),
+			(SELECT rolbypassrls FROM pg_roles WHERE rolname = 'quikticket_worker')`).Scan(&appLogin, &workerBypass); err != nil {
+		t.Fatal(err)
+	}
+	if appLogin || !workerBypass {
+		t.Fatalf("roles: app login=%v worker bypass=%v", appLogin, workerBypass)
+	}
+	var member bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_auth_members m
+			JOIN pg_roles w ON w.oid = m.roleid AND w.rolname = 'quikticket_worker'
+			JOIN pg_roles a ON a.oid = m.member AND a.rolname = 'quikticket_app'
+		)`).Scan(&member); err != nil {
+		t.Fatal(err)
+	}
+	if member {
+		t.Fatal("quikticket_worker is granted to quikticket_app")
+	}
+	var indexes int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM pg_indexes WHERE indexname IN (
+			'outbox_events_pending_created_idx','outbox_events_processed_idx','outbox_events_dead_idx',
+			'tickets_opened_by_idx','tickets_resolved_by_idx','tickets_closed_by_idx',
+			'ticket_comments_author_idx','ticket_activities_actor_idx',
+			'notification_deliveries_user_idx')`).Scan(&indexes); err != nil {
+		t.Fatal(err)
+	}
+	if indexes != 9 {
+		t.Fatalf("ws2 indexes = %d, want 9", indexes)
+	}
+	var def string
+	if err := pool.QueryRow(ctx, `
+		SELECT pg_get_triggerdef(oid) FROM pg_trigger
+		WHERE tgname = 'tickets_search_trigger' AND NOT tgisinternal`).Scan(&def); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(def, "UPDATE OF") {
+		t.Fatalf("search trigger = %s, want UPDATE OF the searchable columns", def)
+	}
+	var helper int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM pg_proc WHERE proname = 'quikticket_rls_apply'`).Scan(&helper); err != nil {
+		t.Fatal(err)
+	}
+	if helper != 0 {
+		t.Fatal("quikticket_rls_apply must not survive the migration")
+	}
+}

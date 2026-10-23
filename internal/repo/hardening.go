@@ -3,6 +3,7 @@ package repo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/shaneburrell/quikticket/internal/db"
@@ -109,16 +110,44 @@ func (r *HardeningRoutes) IdempotencyRelease(ctx context.Context, claimID string
 	return err
 }
 
-// IdempotencyPrune removes completed keys older than the retention window.
+// IdempotencyPrune removes keys older than the retention window. Completed
+// keys age from completed_at. In-progress claims (status 0) age from
+// created_at so a crash cannot pin a key forever. Deletes run in batches.
 func (r *HardeningRoutes) IdempotencyPrune(ctx context.Context, olderThan time.Duration) (int, error) {
-	tag, err := r.Q.Exec(ctx, `
-		DELETE FROM idempotency_keys
-		WHERE completed_at IS NOT NULL AND completed_at < clock_timestamp() - $1::interval`,
-		olderThan.String())
-	if err != nil {
-		return 0, err
+	if olderThan <= 0 {
+		return 0, nil
 	}
-	return int(tag.RowsAffected()), nil
+	interval := fmt.Sprintf("%d milliseconds", olderThan.Milliseconds())
+	const batch = 1000
+	var total int
+	for {
+		if err := ctx.Err(); err != nil {
+			if total > 0 {
+				return total, nil
+			}
+			return total, err
+		}
+		tag, err := r.Q.Exec(ctx, `
+			DELETE FROM idempotency_keys
+			WHERE id IN (
+				SELECT id FROM idempotency_keys
+				WHERE (status <> 0 AND completed_at IS NOT NULL AND completed_at < clock_timestamp() - $1::interval)
+				   OR (status = 0 AND created_at < clock_timestamp() - $1::interval)
+				ORDER BY created_at, id
+				LIMIT $2
+			)`, interval, batch)
+		if err != nil {
+			if total > 0 && ctx.Err() != nil {
+				return total, nil
+			}
+			return total, err
+		}
+		n := int(tag.RowsAffected())
+		total += n
+		if n == 0 || n < batch {
+			return total, nil
+		}
+	}
 }
 
 // MCPAuditInsert records one MCP tool call. tenant_id may be empty (anonymous).

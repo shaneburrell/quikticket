@@ -65,15 +65,21 @@ the service-side `authz.Require` still fires on call.
 - Every business table carries `tenant_id`; repositories filter by it on every
   read, and writes run inside `db.RunInTenantTx`, which sets the
   `app.tenant_id` GUC for the transaction.
-- **Postgres RLS is the backstop**: the runtime role `quikticket_app` is
-  `NOBYPASSRLS`, `tenant_isolation` policies are FORCE'd on all tenant tables,
-  and the exclusions (plumbing tables) are enumerated with written
-  justification. `rls_test.go` proves fail-closed behavior — a forgotten
-  filter returns 0 rows, not another tenant's data — and a drift-guard test
-  fails CI if a new tenant table lacks a policy or an exclusion note.
-- The policy guards the GUC with `CASE WHEN … END`, not `OR` — Postgres
-  doesn't guarantee short-circuit evaluation, and a cast in the wrong arm
-  would raise instead of passing through (documented in migration 0014).
+- **Postgres RLS fails closed.** `quikticket_app` is `NOBYPASSRLS` and
+  `NOLOGIN` (a credential and `LOGIN` come from deploy config, never from
+  migration SQL). `tenant_isolation` is `FORCE`'d on tenant tables, including
+  `groups` and `group_members`. When `app.tenant_id` is unset or empty the
+  policy is `FALSE` — no rows — and a set GUC is strict equality. The
+  predicate is `CASE WHEN … END`, not `AND`/`OR`, because Postgres does not
+  short-circuit boolean operators and an empty GUC must not be cast to uuid.
+  The table owner has a separate permissive policy so migrations still run.
+  Cross-tenant jobs use `quikticket_worker` (`NOLOGIN`, `BYPASSRLS`, or a
+  policy exception when the attribute cannot be set). That role is not
+  granted to `quikticket_app`. Plumbing tables that resolve a tenant before
+  any GUC exists stay excluded, each with a written justification.
+  `rls_test.go` proves an unset GUC and a wrong tenant both return 0 rows,
+  and a drift-guard test fails CI if a new tenant table lacks a policy or
+  an exclusion note.
 
 ## Data protection
 

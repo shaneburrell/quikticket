@@ -56,6 +56,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.MCP.MaxReqSizeBytes <= 0 {
 		t.Error("MCP max request size must be positive")
 	}
+	if !cfg.AutoMigrate {
+		t.Error("AutoMigrate should default on in dev")
+	}
+	if cfg.StatementTimeout.Seconds() != 60 || cfg.IdleInTxTimeout.Seconds() != 60 {
+		t.Errorf("db timeouts = %s / %s, want 60s / 60s", cfg.StatementTimeout, cfg.IdleInTxTimeout)
+	}
 }
 
 func TestLoadRequiresDatabase(t *testing.T) {
@@ -101,6 +107,9 @@ func TestLoadProductionGuards(t *testing.T) {
 		if !cfg.MCP.RequireToken {
 			t.Error("QUIK_MCP_REQUIRE_TOKEN should default on in prod")
 		}
+		if cfg.AutoMigrate {
+			t.Error("AutoMigrate should default off outside dev")
+		}
 	})
 
 	t.Run("production alias requires an MCP token", func(t *testing.T) {
@@ -115,6 +124,9 @@ func TestLoadProductionGuards(t *testing.T) {
 		}
 		if !cfg.MCP.RequireToken {
 			t.Error("env=production should default QUIK_MCP_REQUIRE_TOKEN on")
+		}
+		if cfg.AutoMigrate {
+			t.Error("AutoMigrate should default off for the production alias")
 		}
 	})
 
