@@ -1,5 +1,6 @@
 import { redirect } from '@sveltejs/kit';
 import { actionFail, apiGet, apiSend, csrfFrom } from '#lib/server/api';
+import { redirectAnonymous } from '#lib/server/auth';
 import type { Actions, PageServerLoad } from './$types';
 
 export interface ProblemRow {
@@ -13,14 +14,18 @@ export interface ProblemRow {
 	updated_at: string;
 }
 
-export const load: PageServerLoad = async ({ request, url, cookies }) => {
+export const load: PageServerLoad = async ({ request, url, cookies, parent }) => {
 	const cookie = request.headers.get('cookie');
 	const status = url.searchParams.get('status') ?? '';
 	const q = url.searchParams.get('q') ?? '';
-	const res = await apiGet<{ problems: ProblemRow[]; total: number }>(
-		`/api/v1/problems?limit=50${status ? `&status=${encodeURIComponent(status)}` : ''}${q ? `&q=${encodeURIComponent(q)}` : ''}`,
-		{ cookie }
-	);
+	const [res, layout] = await Promise.all([
+		apiGet<{ problems: ProblemRow[]; total: number }>(
+			`/api/v1/problems?limit=50${status ? `&status=${encodeURIComponent(status)}` : ''}${q ? `&q=${encodeURIComponent(q)}` : ''}`,
+			{ cookie }
+		),
+		parent()
+	]);
+	redirectAnonymous(layout.user, url, [res]);
 	return {
 		status,
 		q,

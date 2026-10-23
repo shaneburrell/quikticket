@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import { enhance } from '$app/forms';
+	import { enhanceForm } from '#lib/enhance';
 	import type { ActionData, PageData } from './$types';
 
 	interface Props {
@@ -8,8 +9,26 @@
 		form?: ActionData;
 	}
 
-	let { data, form }: Props = $props();
+	let { data, form: actionForm }: Props = $props();
+
+	/** actionFail types its extra values loosely, so name the fields this page reads back. */
+	type FormResult = {
+		error?: string;
+		code?: string;
+		requestId?: string;
+		accountExists?: boolean;
+		needsPassword?: boolean;
+		wrongUser?: boolean;
+	};
+	const form = $derived(actionForm as FormResult | null | undefined);
 	let submitting = $state(false);
+	const submit = enhanceForm({
+		reset: false,
+		idempotency: false,
+		onPending: (pending) => {
+			submitting = pending;
+		}
+	});
 	let password = $state('');
 	let confirm = $state('');
 	const token = $derived(page.url.searchParams.get('token') ?? '');
@@ -79,17 +98,7 @@
 					<span>This link is missing its invite token. Ask the person who invited you to resend it.</span>
 				</div>
 			{:else}
-				<form
-					method="POST"
-					class="grid gap-4"
-					use:enhance={() => {
-						submitting = true;
-						return async ({ update }) => {
-							submitting = false;
-							await update();
-						};
-					}}
-				>
+				<form method="POST" class="grid gap-4" use:enhance={submit}>
 					<input type="hidden" name="token" value={token} />
 
 					{#if form?.error}

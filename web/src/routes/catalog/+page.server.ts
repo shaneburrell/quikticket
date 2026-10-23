@@ -1,6 +1,6 @@
 import { redirect } from '@sveltejs/kit';
 import { actionFail, apiGet, apiSend, csrfFrom } from '#lib/server/api';
-import { hasPerm, whoami } from '#lib/server/auth';
+import { hasPerm, redirectAnonymous, whoami } from '#lib/server/auth';
 import type { Actions, PageServerLoad } from './$types';
 
 export interface FormField {
@@ -131,12 +131,14 @@ function taskList(raw: unknown): string[] {
 const invalid = (message: string, values: Record<string, unknown> = {}) =>
 	actionFail({ status: 400, body: { message } }, values);
 
-export const load: PageServerLoad = async ({ request }) => {
+export const load: PageServerLoad = async ({ request, url, parent }) => {
 	const cookie = request.headers.get('cookie');
-	const [cat, me] = await Promise.all([
+	const [cat, me, layout] = await Promise.all([
 		apiGet<{ categories: ManageCategory[]; items: RawItem[] }>('/api/v1/catalog', { cookie }),
-		whoami(cookie)
+		whoami(cookie),
+		parent()
 	]);
+	redirectAnonymous(layout.user ?? me, url, [cat]);
 	// PUT /catalog/categories and /catalog/items both require catalog:manage.
 	const publisher = hasPerm(me, 'catalog:manage');
 	const rawItems = cat.ok ? cat.data.items ?? [] : [];

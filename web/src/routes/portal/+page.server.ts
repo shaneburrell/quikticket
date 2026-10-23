@@ -1,5 +1,6 @@
 import { fail, redirect } from '@sveltejs/kit';
 import { actionFail, apiGet, apiSend, csrfFrom, errMessage } from '#lib/server/api';
+import { redirectAnonymous } from '#lib/server/auth';
 import type { Actions, PageServerLoad } from './$types';
 
 interface AskHit {
@@ -60,17 +61,19 @@ interface PortalStatusView {
 	}[];
 }
 
-export const load: PageServerLoad = async ({ request, url }) => {
+export const load: PageServerLoad = async ({ request, url, parent }) => {
 	const cookie = request.headers.get('cookie');
 	const q = url.searchParams.get('q')?.trim() ?? '';
 
-	const [search, hits, catalog, approvals, portalStatus] = await Promise.all([
+	const [search, hits, catalog, approvals, portalStatus, layout] = await Promise.all([
 		apiGet<SearchEnvelope>('/api/v1/tickets?requester=me&sort=updated_at&dir=desc&limit=50', { cookie }),
 		q ? apiGet<{ articles: AskHit[] }>(`/api/v1/kb/suggest?text=${encodeURIComponent(q)}&limit=4`, { cookie }) : Promise.resolve(null),
 		apiGet<{ items?: CatalogLite[] }>('/api/v1/catalog', { cookie }),
 		apiGet<ApprovalsShape>('/api/v1/approvals/pending', { cookie }),
-		apiGet<PortalStatusView>('/api/v1/portal/status', { cookie })
+		apiGet<PortalStatusView>('/api/v1/portal/status', { cookie }),
+		parent()
 	]);
+	redirectAnonymous(layout.user, url, [search, hits, catalog, approvals, portalStatus]);
 	const suggestions = hits?.ok ? hits.data.articles ?? [] : [];
 	const catalogItems = catalog.ok ? catalog.data.items ?? [] : [];
 	return {

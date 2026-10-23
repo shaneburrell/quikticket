@@ -1,6 +1,6 @@
 import type { Cookies } from '@sveltejs/kit';
 import { redirect } from '@sveltejs/kit';
-import { apiBase, apiGet } from './api';
+import { apiBase, apiGet, csrfFrom } from './api';
 import type { Whoami } from '#lib/types';
 
 const SESSION_COOKIE = 'qt_session';
@@ -66,9 +66,10 @@ export async function login(
 
 	if (!res.ok) {
 		const detail = typeof body.detail === 'string' ? body.detail : 'Sign-in failed.';
-		const err = new Error(detail) as Error & { code?: string };
-		if (typeof body.code === 'string') err.code = body.code;
-		throw err;
+		const code = typeof body.code === 'string' ? body.code : '';
+		const requestId =
+			(typeof body.request_id === 'string' && body.request_id) || res.headers.get('x-request-id') || '';
+		throw authProblem(res.status, detail, code, requestId);
 	}
 
 	// The API sets HttpOnly session + readable CSRF cookies; mirror both.
@@ -79,12 +80,45 @@ export async function login(
 
 // cookieSecure is true when the operator asked for it, or when they left it
 // unset and the browser-facing API URL is https. Explicit "false" stays off
-// for local HTTP.
+// for local HTTP. The default is unchanged; production without Secure only warns.
 function cookieSecure(): boolean {
+	const secure = cookieWouldBeSecure();
+	if (!secure) warnInsecureSessionCookie();
+	return secure;
+}
+
+function cookieWouldBeSecure(): boolean {
 	const raw = process.env.QUIK_COOKIE_SECURE;
 	if (raw === 'true') return true;
 	if (raw === 'false') return false;
 	return (process.env.PUBLIC_API_URL ?? '').startsWith('https://');
+}
+
+// The API treats QUIK_ENV=prod as production (config.Load). The chart also
+// ships QUIK_ENV=production, and the web image sets NODE_ENV=production.
+function productionRuntime(): boolean {
+	if ((process.env.NODE_ENV ?? '').toLowerCase() === 'production') return true;
+	const env = (process.env.QUIK_ENV ?? '').toLowerCase();
+	return env === 'prod' || env === 'production';
+}
+
+let warnedInsecureCookie = false;
+
+/**
+ * warnInsecureSessionCookie logs once when this process would set the session
+ * cookie without Secure in production and QUIK_COOKIE_SECURE is not exactly
+ * "true". Local HTTP dev (development NODE_ENV, QUIK_ENV not prod) stays quiet
+ * and still omits Secure.
+ */
+export function warnInsecureSessionCookie(): void {
+	if (warnedInsecureCookie) return;
+	if (!productionRuntime()) return;
+	if (process.env.QUIK_COOKIE_SECURE === 'true') return;
+	if (cookieWouldBeSecure()) return;
+	warnedInsecureCookie = true;
+	console.warn(
+		'quikticket: session cookie will be set without the Secure attribute in production. Set QUIK_COOKIE_SECURE=true, or point PUBLIC_API_URL at an https origin.'
+	);
 }
 
 /** mirrorCookies copies the API's session/CSRF Set-Cookie headers onto the browser. */
@@ -120,11 +154,34 @@ function mirrorCookies(cookies: Cookies, res: Response): void {
 /** AcceptInviteError is the API problem from POST /auth/invite/accept. */
 export class AcceptInviteError extends Error {
 	readonly code: string;
-	constructor(code: string, detail: string) {
+	readonly requestId: string;
+	constructor(code: string, detail: string, requestId = '') {
 		super(detail);
 		this.name = 'AcceptInviteError';
 		this.code = code;
+		this.requestId = requestId;
 	}
+}
+
+/** authProblem is an Error actionFail can read: status, code, and request id. */
+function authProblem(status: number, detail: string, code: string, requestId: string): Error {
+	const err = new Error(detail) as Error & {
+		status: number;
+		code?: string;
+		body: { message: string; code?: string; requestId?: string };
+	};
+	err.status = status >= 400 && status <= 599 ? status : 401;
+	if (code) err.code = code;
+	err.body = {
+		message: detail,
+		...(code ? { code } : {}),
+		...(requestId ? { requestId } : {})
+	};
+	return err;
+}
+
+function hasSessionCookie(header: string): boolean {
+	return header.split(';').some((part) => part.trim().startsWith(`${SESSION_COOKIE}=`));
 }
 
 /**
@@ -136,14 +193,23 @@ export class AcceptInviteError extends Error {
 export async function acceptInvite(
 	cookies: Cookies,
 	input: { token: string; password: string },
-	cookieHeader?: string | null
+	cookieHeader?: string | null,
+	request?: Request
 ): Promise<string> {
 	let res: Response;
 	const headers: Record<string, string> = {
 		'Content-Type': 'application/json',
 		Accept: 'application/json'
 	};
-	if (cookieHeader) headers.Cookie = cookieHeader;
+	if (cookieHeader) {
+		headers.Cookie = cookieHeader;
+		// A live session makes this an authenticated mutation. Forward the
+		// double-submit token the same way other writes do.
+		if (hasSessionCookie(cookieHeader)) {
+			const csrf = csrfFrom(cookies, request);
+			if (csrf) headers['X-CSRF-Token'] = csrf;
+		}
+	}
 	try {
 		res = await fetch(`${apiBase()}/api/v1/auth/invite/accept`, {
 			method: 'POST',
@@ -156,14 +222,16 @@ export async function acceptInvite(
 	if (!res.ok) {
 		let detail = 'This invite is invalid or expired.';
 		let code = '';
+		let requestId = res.headers.get('x-request-id') ?? '';
 		try {
-			const body = (await res.json()) as { detail?: string; code?: string };
+			const body = (await res.json()) as { detail?: string; code?: string; request_id?: string };
 			if (typeof body.detail === 'string' && body.detail) detail = body.detail;
 			if (typeof body.code === 'string') code = body.code;
+			if (typeof body.request_id === 'string' && body.request_id) requestId = body.request_id;
 		} catch {
 			/* keep default */
 		}
-		throw new AcceptInviteError(code, detail);
+		throw new AcceptInviteError(code, detail, requestId);
 	}
 	mirrorCookies(cookies, res);
 	// Resolve who just arrived: the accept handler decides whether this
@@ -194,6 +262,26 @@ export async function logout(cookies: Cookies, cookie: string | undefined, csrf:
 export function requireUser(user: Whoami | null): Whoami {
 	if (!user) redirect(303, '/login');
 	return user;
+}
+
+/**
+ * redirectAnonymous sends a signed-out list load to login and keeps the path
+ * that was requested. whoami collapses a dead API and a missing session into
+ * null, so a 5xx or a network failure (status 0) stays on the page for its
+ * error state. Only HTTP 401 is the sign-in redirect. Pages that already
+ * redirect on a missing user are not callers of this.
+ */
+export function redirectAnonymous(
+	user: Whoami | null,
+	url: URL,
+	results: readonly ({ status: number } | null | undefined)[]
+): void {
+	if (user) return;
+	const statuses = results.flatMap((result) => (result ? [result.status] : []));
+	if (statuses.some((status) => status === 0 || status >= 500)) return;
+	if (!statuses.includes(401)) return;
+	const next = `${url.pathname}${url.search}`;
+	redirect(303, `/login?next=${encodeURIComponent(next)}`);
 }
 
 /** has reports whether the signed-in user's permission list covers perm. */

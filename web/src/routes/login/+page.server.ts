@@ -1,4 +1,4 @@
-import { fail, redirect } from '@sveltejs/kit';
+import { redirect } from '@sveltejs/kit';
 import { actionFail } from '#lib/server/api';
 import { login, logout } from '#lib/server/auth';
 import type { Actions, PageServerLoad } from './$types';
@@ -46,8 +46,9 @@ export const actions: Actions = {
 		const code = String(form.get('totp_code') ?? form.get('code') ?? '').trim();
 		const next = String(form.get('next') || url.searchParams.get('next') || '');
 
+		const kept = { email, tenant, next, mfa: false };
 		if (!email || !password) {
-			return fail(400, { email, tenant, next, mfa: false, error: 'Email and password are required.' });
+			return actionFail({ status: 400, message: 'Email and password are required.' }, kept);
 		}
 		try {
 			await login(cookies, { email, password, tenant: tenant || undefined, code: code || undefined });
@@ -55,21 +56,16 @@ export const actions: Actions = {
 			const coded = err as Error & { code?: string };
 			// auth.login() tags transport failures so they are not reported as bad credentials.
 			if (coded.code === 'network') {
-				return actionFail({ status: 503, message: 'The sign-in service is unavailable. Try again shortly.' }, {
-					email,
-					tenant,
-					next,
-					mfa: false
-				});
+				return actionFail(
+					{
+						status: 503,
+						body: { message: 'The sign-in service is unavailable. Try again shortly.', code: 'network' }
+					},
+					kept
+				);
 			}
 			const mfa = coded.code === 'mfa_required' || coded.code === 'mfa_invalid';
-			return fail(401, {
-				email,
-				tenant,
-				next,
-				mfa,
-				error: err instanceof Error ? err.message : 'Sign-in failed.'
-			});
+			return actionFail(err, { email, tenant, next, mfa });
 		}
 		redirect(303, sameOriginPath(next, url.origin));
 	},

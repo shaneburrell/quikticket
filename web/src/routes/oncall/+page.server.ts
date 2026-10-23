@@ -1,5 +1,5 @@
 import { actionFail, apiGet, apiSend, csrfFrom } from '#lib/server/api';
-import { hasPerm, whoami } from '#lib/server/auth';
+import { hasPerm, redirectAnonymous, whoami } from '#lib/server/auth';
 import type { GroupRow } from '#lib/types';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -37,13 +37,13 @@ function rfc(v: string): string {
 	return s;
 }
 
-export const load: PageServerLoad = async ({ request, cookies }) => {
+export const load: PageServerLoad = async ({ request, cookies, url, parent }) => {
 	const cookie = request.headers.get('cookie');
 	const fwd = { cookie };
 	const now = new Date();
 	const from = new Date(now.getTime() - 24 * 3600_000).toISOString();
 	const to = new Date(now.getTime() + 14 * 24 * 3600_000).toISOString();
-	const [nowRes, shifts, groups, workload, me] = await Promise.all([
+	const [nowRes, shifts, groups, workload, me, layout] = await Promise.all([
 		apiGet<{ groups: OncallNow[] }>('/api/v1/oncall/now', fwd),
 		apiGet<{ shifts: OncallShift[] }>(
 			`/api/v1/oncall/shifts?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
@@ -51,8 +51,10 @@ export const load: PageServerLoad = async ({ request, cookies }) => {
 		),
 		apiGet<{ groups: { id: string; name: string }[] }>('/api/v1/groups', fwd),
 		apiGet<{ groups: GroupRow[] }>('/api/v1/groups/workload', fwd),
-		whoami(cookie)
+		whoami(cookie),
+		parent()
 	]);
+	redirectAnonymous(layout.user ?? me, url, [nowRes, shifts, groups, workload]);
 
 	const peopleByEmail = new Map<string, OncallPerson>();
 	if (workload.ok) {

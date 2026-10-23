@@ -1,5 +1,6 @@
 import { redirect } from '@sveltejs/kit';
 import { actionFail, apiGet, apiSend, csrfFrom, errMessage } from '#lib/server/api';
+import { redirectAnonymous } from '#lib/server/auth';
 import type {
 	QueueRow,
 	SavedView,
@@ -123,7 +124,7 @@ function viewParams(search: string): { params: Record<string, string>; mode: str
 	return { params, mode };
 }
 
-export const load: PageServerLoad = async ({ request, url }) => {
+export const load: PageServerLoad = async ({ request, url, parent }) => {
 	const cookie = request.headers.get('cookie');
 	const get = (k: string) => (url.searchParams.get(k) ?? '').trim();
 	const q = get('q');
@@ -166,12 +167,15 @@ export const load: PageServerLoad = async ({ request, url }) => {
 	params.set('limit', '25');
 	if (cursor) params.set('cursor', cursor);
 
-	const [res, schema, views, queues] = await Promise.all([
+	const [res, schema, views, queues, layout] = await Promise.all([
 		apiGet<TicketPage>(`/api/v1/tickets?${params}`, { cookie }),
 		apiGet<{ types: RawSchemaType[] | null }>('/api/v1/ticket-schema', { cookie }),
 		apiGet<{ views: SavedView[] | null }>('/api/v1/saved-views?domain=tickets', { cookie }),
-		apiGet<{ queues: QueueRow[] | null }>('/api/v1/queues', { cookie })
+		apiGet<{ queues: QueueRow[] | null }>('/api/v1/queues', { cookie }),
+		parent()
 	]);
+	// 401 is signed-out, not a dead API. 5xx still falls through to `broken`.
+	redirectAnonymous(layout.user, url, [res, schema, views, queues]);
 	const queueRows = queues.ok ? (queues.data.queues ?? []).filter((r) => r.is_active) : [];
 	return {
 		rows: res.ok ? res.data.items ?? [] : [],

@@ -1,5 +1,6 @@
 import { redirect } from '@sveltejs/kit';
 import { actionFail, apiGet, apiSend, csrfFrom } from '#lib/server/api';
+import { redirectAnonymous } from '#lib/server/auth';
 import type { Actions, PageServerLoad } from './$types';
 
 export interface IncidentRow {
@@ -34,18 +35,20 @@ export interface AlertRow {
 	last_seen_at: string;
 }
 
-export const load: PageServerLoad = async ({ request, url, cookies }) => {
+export const load: PageServerLoad = async ({ request, url, cookies, parent }) => {
 	const cookie = request.headers.get('cookie');
 	const pir = url.searchParams.get('pir') ?? '';
 	const status = url.searchParams.get('status') ?? '';
 	const declare = (url.searchParams.get('declare') ?? '').trim();
-	const [res, alerts] = await Promise.all([
+	const [res, alerts, layout] = await Promise.all([
 		apiGet<{ incidents: IncidentRow[]; total: number }>(
 			`/api/v1/incidents${pir === 'open' ? '?pir=open' : ''}`,
 			{ cookie }
 		),
-		apiGet<{ alerts: AlertRow[] | null }>('/api/v1/alerts', { cookie })
+		apiGet<{ alerts: AlertRow[] | null }>('/api/v1/alerts', { cookie }),
+		parent()
 	]);
+	redirectAnonymous(layout.user, url, [res, alerts]);
 	return {
 		pir,
 		status,

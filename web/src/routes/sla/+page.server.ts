@@ -1,5 +1,5 @@
 import { actionFail, apiGet, apiSend, csrfFrom } from '#lib/server/api';
-import { hasPerm, whoami } from '#lib/server/auth';
+import { hasPerm, redirectAnonymous, whoami } from '#lib/server/auth';
 import type { CalendarException, SLACalendar, SLAPolicy, SLAReport, SLATimer } from '#lib/types';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -18,16 +18,18 @@ function policyView(p: PolicyWire): SLAPolicy {
 	};
 }
 
-export const load: PageServerLoad = async ({ request }) => {
+export const load: PageServerLoad = async ({ request, url, parent }) => {
 	const cookie = request.headers.get('cookie');
-	const [policies, report, timers, calendars, groups, me] = await Promise.all([
+	const [policies, report, timers, calendars, groups, me, layout] = await Promise.all([
 		apiGet<{ policies: PolicyWire[] }>('/api/v1/sla/policies', { cookie }),
 		apiGet<SLAReport>('/api/v1/sla/report?days=7', { cookie }),
 		apiGet<{ timers: SLATimer[] }>('/api/v1/sla/timers?limit=50', { cookie }),
 		apiGet<{ calendars: SLACalendar[] }>('/api/v1/sla/calendars', { cookie }),
 		apiGet<{ groups: { name: string }[] }>('/api/v1/groups', { cookie }),
-		whoami(cookie)
+		whoami(cookie),
+		parent()
 	]);
+	redirectAnonymous(layout.user ?? me, url, [policies, report, timers, calendars, groups]);
 	return {
 		policies: policies.ok ? (policies.data.policies ?? []).map(policyView) : [],
 		report: report.ok ? report.data : null,

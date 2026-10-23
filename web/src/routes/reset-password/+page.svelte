@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { enhanceForm } from '#lib/enhance';
 	import type { ActionData, PageData } from './$types';
 
 	interface Props {
@@ -7,9 +8,34 @@
 		form?: ActionData;
 	}
 
-	let { data, form }: Props = $props();
+	let { data, form: actionForm }: Props = $props();
+
+	/** actionFail types its extra values loosely, so name the fields this page reads back. */
+	type FormResult = {
+		error?: string;
+		code?: string;
+		requestId?: string;
+		ok?: string;
+		token?: string;
+		email?: string;
+	};
+	const form = $derived(actionForm as FormResult | null | undefined);
 	let requesting = $state(false);
 	let confirming = $state(false);
+	const requestEnhance = enhanceForm({
+		reset: false,
+		idempotency: false,
+		onPending: (pending) => {
+			requesting = pending;
+		}
+	});
+	const confirmEnhance = enhanceForm({
+		reset: false,
+		idempotency: false,
+		onPending: (pending) => {
+			confirming = pending;
+		}
+	});
 	let manualToken = $state(false);
 	let password = $state('');
 	let confirm = $state('');
@@ -66,18 +92,7 @@
 			<div class="card border border-base-300/80 bg-base-100 shadow-sm">
 				<div class="card-body">
 					<h2 class="card-title text-base">Choose a new password</h2>
-					<form
-						method="POST"
-						action="?/confirm"
-						class="grid gap-3"
-						use:enhance={() => {
-							confirming = true;
-							return async ({ update }) => {
-								confirming = false;
-								await update();
-							};
-						}}
-					>
+					<form method="POST" action="?/confirm" class="grid gap-3" use:enhance={confirmEnhance}>
 						<label class="flex flex-col gap-1">
 							<span class="text-sm opacity-80">Reset token</span>
 							<input class="input" name="token" required value={form?.token || data.token} />
@@ -137,21 +152,10 @@
 			<div class="card border border-base-300/80 bg-base-100 shadow-sm">
 				<div class="card-body">
 					<h2 class="card-title text-base">Request a reset link</h2>
-					<form
-						method="POST"
-						action="?/request"
-						class="grid gap-3"
-						use:enhance={() => {
-							requesting = true;
-							return async ({ update }) => {
-								requesting = false;
-								await update();
-							};
-						}}
-					>
+					<form method="POST" action="?/request" class="grid gap-3" use:enhance={requestEnhance}>
 						<label class="flex flex-col gap-1">
 							<span class="text-sm opacity-80">Email</span>
-							<input class="input" type="email" name="email" autocomplete="username" required />
+							<input class="input" type="email" name="email" autocomplete="username" required value={form?.email ?? ''} />
 						</label>
 						<button class="btn btn-outline" disabled={requesting} type="submit">
 							{#if requesting}

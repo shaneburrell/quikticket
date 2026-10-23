@@ -1,5 +1,5 @@
 import { actionFail, apiGet, apiSend, csrfFrom } from '#lib/server/api';
-import { hasPerm, whoami } from '#lib/server/auth';
+import { hasPerm, redirectAnonymous, whoami } from '#lib/server/auth';
 import type { GroupRow, QueueRow, TicketPage } from '#lib/types';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -114,10 +114,10 @@ function addPerson(
 	});
 }
 
-export const load: PageServerLoad = async ({ request, url }) => {
+export const load: PageServerLoad = async ({ request, url, parent }) => {
 	const cookie = request.headers.get('cookie');
 	const queue = url.searchParams.get('queue') ?? '';
-	const [queues, workload, tickets, rules, automations, me] = await Promise.all([
+	const [queues, workload, tickets, rules, automations, me, layout] = await Promise.all([
 		apiGet<{ queues: QueueRow[] }>('/api/v1/queues', { cookie }),
 		apiGet<{ groups: RoutingGroup[] }>('/api/v1/groups/workload', { cookie }),
 		apiGet<TicketPage>(
@@ -126,8 +126,10 @@ export const load: PageServerLoad = async ({ request, url }) => {
 		),
 		apiGet<{ rules: RoutingRuleView[] }>('/api/v1/routing-rules', { cookie }),
 		apiGet<{ automations: AutomationView[] | null }>('/api/v1/automations', { cookie }),
-		whoami(cookie)
+		whoami(cookie),
+		parent()
 	]);
+	redirectAnonymous(layout.user ?? me, url, [queues, workload, tickets, rules, automations]);
 	// The list endpoints only need routing:read. Forms are routing:manage,
 	// asked of whoami rather than guessed from the role name.
 	const writer = hasPerm(me, 'routing:manage');

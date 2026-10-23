@@ -1,5 +1,6 @@
 import { redirect } from '@sveltejs/kit';
 import { actionFail, apiGet, apiSend, csrfFrom } from '#lib/server/api';
+import { redirectAnonymous } from '#lib/server/auth';
 import type { Asset, BusinessService, CI, CIType, GroupRow, MaintenanceWindow } from '#lib/types';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -73,12 +74,12 @@ function toIsoInstant(raw: string): string | null {
 const invalid = (message: string, values: Record<string, unknown> = {}) =>
 	actionFail({ status: 400, body: { message } }, values);
 
-export const load: PageServerLoad = async ({ request, url, cookies }) => {
+export const load: PageServerLoad = async ({ request, url, cookies, parent }) => {
 	const cookie = request.headers.get('cookie');
 	const q = url.searchParams.get('q') ?? '';
 	const cls = url.searchParams.get('class') ?? '';
 	const fwd = { cookie };
-	const [cis, types, services, assets, windows, contracts, licenses, workload] = await Promise.all([
+	const [cis, types, services, assets, windows, contracts, licenses, workload, layout] = await Promise.all([
 		apiGet<{ cis: CI[]; total: number }>(
 			`/api/v1/cmdb/cis?limit=200${q ? `&q=${encodeURIComponent(q)}` : ''}${cls ? `&class=${encodeURIComponent(cls)}` : ''}`,
 			{ cookie }
@@ -89,8 +90,10 @@ export const load: PageServerLoad = async ({ request, url, cookies }) => {
 		apiGet<{ windows: MaintenanceWindow[] }>('/api/v1/cmdb/windows', { cookie }),
 		apiGet<{ contracts: Contract[] | null }>('/api/v1/cmdb/contracts', fwd),
 		apiGet<{ licenses: License[] | null }>('/api/v1/cmdb/licenses', fwd),
-		apiGet<{ groups: GroupRow[] }>('/api/v1/groups/workload', fwd)
+		apiGet<{ groups: GroupRow[] }>('/api/v1/groups/workload', fwd),
+		parent()
 	]);
+	redirectAnonymous(layout.user, url, [cis, types, services, assets, windows, contracts, licenses, workload]);
 	// Checkout targets: every member of any group the caller can see.
 	const memberMap = new Map<string, Member>();
 	if (workload.ok) {

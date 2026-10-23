@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { enhanceForm } from '#lib/enhance';
 	import { publicApi } from '#lib/public-env';
 	import type { ActionData, PageData } from './$types';
 
@@ -8,9 +9,28 @@
 		form?: ActionData;
 	}
 
-	let { data, form }: Props = $props();
+	let { data, form: actionForm }: Props = $props();
+
+	/** actionFail types its extra values loosely, so name the fields this page reads back. */
+	type FormResult = {
+		error?: string;
+		code?: string;
+		requestId?: string;
+		email?: string;
+		tenant?: string;
+		next?: string;
+		mfa?: boolean;
+	};
+	const form = $derived(actionForm as FormResult | null | undefined);
 	let submitting = $state(false);
 	const stepUp = $derived(form?.mfa === true);
+	const submit = enhanceForm({
+		reset: false,
+		idempotency: false,
+		onPending: (pending) => {
+			submitting = pending;
+		}
+	});
 </script>
 
 <svelte:head>
@@ -32,19 +52,12 @@
 				<div class="divider text-xs text-base-content/60">or continue with password</div>
 			{/if}
 
-			<form
-				method="POST"
-				action="?/login"
-				class="grid gap-4"
-				use:enhance={() => {
-					submitting = true;
-					return async ({ update }) => {
-						submitting = false;
-						await update();
-					};
-				}}
-			>
+			<form method="POST" action="?/login" class="grid gap-4" use:enhance={submit}>
 				<input type="hidden" name="next" value={form?.next ?? data.next ?? ''} />
+
+				<div class="sr-only" aria-live="polite">
+					{#if stepUp}Authenticator code required. Enter the 6-digit code from your authenticator app. Your email is still filled in.{/if}
+				</div>
 
 				{#if form?.error}
 					<div class="alert alert-error alert-soft text-sm">

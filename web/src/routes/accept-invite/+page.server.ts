@@ -1,4 +1,5 @@
-import { fail, redirect } from '@sveltejs/kit';
+import { redirect } from '@sveltejs/kit';
+import { actionFail } from '#lib/server/api';
 import { AcceptInviteError, acceptInvite } from '#lib/server/auth';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -26,49 +27,45 @@ export const actions: Actions = {
 		const confirm = String(form.get('confirm') ?? '');
 
 		if (!token) {
-			return fail(400, {
-				error: 'This link is missing its invite token.',
-				code: '',
-				accountExists: false,
-				needsPassword: false,
-				wrongUser: false
-			});
+			return actionFail(
+				{ status: 400, body: { message: 'This link is missing its invite token.', code: '' } },
+				{ accountExists: false, needsPassword: false, wrongUser: false }
+			);
 		}
 		if ((password || confirm) && password !== confirm) {
-			return fail(400, {
-				error: 'The two passwords do not match.',
-				code: 'password_mismatch',
-				accountExists: false,
-				needsPassword: true,
-				wrongUser: false
-			});
+			return actionFail(
+				{ status: 400, body: { message: 'The two passwords do not match.', code: 'password_mismatch' } },
+				{ accountExists: false, needsPassword: true, wrongUser: false }
+			);
 		}
 		if (password && password.length < 10) {
-			return fail(400, {
-				error: 'Password must be at least 10 characters.',
-				code: 'weak_password',
-				accountExists: false,
-				needsPassword: true,
-				wrongUser: false
-			});
+			return actionFail(
+				{ status: 400, body: { message: 'Password must be at least 10 characters.', code: 'weak_password' } },
+				{ accountExists: false, needsPassword: true, wrongUser: false }
+			);
 		}
 		let role = '';
 		try {
 			// Forward the browser cookie so an existing session is the account
 			// that joins. The API ignores a new password in that case.
-			role = await acceptInvite(cookies, { token, password }, request.headers.get('cookie'));
+			role = await acceptInvite(cookies, { token, password }, request.headers.get('cookie'), request);
 		} catch (err) {
 			const code = err instanceof AcceptInviteError ? err.code : '';
 			const message = err instanceof Error ? err.message : 'Could not accept the invite.';
+			const requestId = err instanceof AcceptInviteError ? err.requestId : '';
 			const accountExists =
 				code === 'invite_signin_required' || code === 'invite_wrong_user' || code === 'already_member';
-			return fail(inviteStatus(code), {
-				error: message,
-				code,
-				accountExists,
-				needsPassword: code === 'weak_password' || code === 'password_mismatch',
-				wrongUser: code === 'invite_wrong_user'
-			});
+			return actionFail(
+				{
+					status: inviteStatus(code),
+					body: { message, code, ...(requestId ? { requestId } : {}) }
+				},
+				{
+					accountExists,
+					needsPassword: code === 'weak_password' || code === 'password_mismatch',
+					wrongUser: code === 'invite_wrong_user'
+				}
+			);
 		}
 		// A brand-new admin has an empty tenant in front of them; put them at
 		// the checklist instead of an empty dashboard.

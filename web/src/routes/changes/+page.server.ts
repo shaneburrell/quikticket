@@ -1,4 +1,5 @@
 import { actionFail, apiGet, apiSend, csrfFrom } from '#lib/server/api';
+import { redirectAnonymous } from '#lib/server/auth';
 import type { CI, ChangeRow, MyApproval } from '#lib/types';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -56,7 +57,7 @@ function wallToIso(raw: string, tzOffset: number | null): string | null {
 const invalid = (message: string, values: Record<string, unknown> = {}) =>
 	actionFail({ status: 400, body: { message } }, values);
 
-export const load: PageServerLoad = async ({ request, url, cookies }) => {
+export const load: PageServerLoad = async ({ request, url, cookies, parent }) => {
 	const cookie = request.headers.get('cookie');
 	const state = url.searchParams.get('state') ?? '';
 	const kind = url.searchParams.get('kind') ?? '';
@@ -69,7 +70,7 @@ export const load: PageServerLoad = async ({ request, url, cookies }) => {
 	if (risk) qs.set('risk', risk);
 	if (q) qs.set('q', q);
 
-	const [changes, approvals, models, releases, cis, freezes] = await Promise.all([
+	const [changes, approvals, models, releases, cis, freezes, layout] = await Promise.all([
 		apiGet<{ changes: ChangeRow[]; total: number }>(`/api/v1/changes?${qs.toString()}`, {
 			cookie
 		}),
@@ -77,8 +78,10 @@ export const load: PageServerLoad = async ({ request, url, cookies }) => {
 		apiGet<{ models: ChangeModelRow[] | null }>('/api/v1/change-models', { cookie }),
 		apiGet<{ releases: ReleaseRow[] | null }>('/api/v1/releases', { cookie }),
 		apiGet<{ cis: CI[] | null }>('/api/v1/cmdb/cis?limit=100', { cookie }).catch(() => null),
-		apiGet<{ freezes: FreezeRow[] | null }>('/api/v1/change-freezes', { cookie })
+		apiGet<{ freezes: FreezeRow[] | null }>('/api/v1/change-freezes', { cookie }),
+		parent()
 	]);
+	redirectAnonymous(layout.user, url, [changes, approvals, models, releases, cis, freezes]);
 	return {
 		state,
 		kind,
