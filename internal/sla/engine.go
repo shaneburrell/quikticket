@@ -44,7 +44,11 @@ func (s *Service) calendarFor(ctx context.Context, tenantID string, policy *repo
 		}
 		return nil, err
 	}
-	c, err := ParseCalendar(row.Name, row.Timezone, row.Hours, toExcs(row.Exceptions))
+	excs, err := toExcs(row.Exceptions)
+	if err != nil {
+		return nil, err
+	}
+	c, err := ParseCalendar(row.Name, row.Timezone, row.Hours, excs)
 	if err != nil {
 		return nil, err
 	}
@@ -132,6 +136,20 @@ func (s *Service) OnTicketCreate(ctx context.Context, tkt repo.Ticket) error {
 			continue
 		}
 		target := mins2ms(*m)
+		if terminalCategory(tkt.StatusCategory) {
+			at := now
+			if _, err := r.InsertTimer(ctx, repo.SLATimerRow{
+				TenantID: a.TenantID, TicketID: tkt.ID, PolicyID: policy.ID, Kind: kind,
+				AnchorAt: tkt.CreatedAt, TargetMs: target, RemainingMs: 0,
+				State: "completed", CompletedAt: &at,
+			}); err != nil {
+				return err
+			}
+			if err := r.AddEvent(ctx, a.TenantID, tkt.ID, "", policy.Name, kind, "completed", nil); err != nil {
+				return err
+			}
+			continue
+		}
 		due := cal.Advance(tkt.CreatedAt, target)
 		warn := cal.Advance(tkt.CreatedAt, target*int64(policy.WarnPercent)/100)
 		state, remaining := "running", target
@@ -243,7 +261,7 @@ func (s *Service) OnTicketEvent(ctx context.Context, tkt repo.Ticket, ev tickets
 				}
 			}
 		}
-		customerSpoke, err := customerContactAfter(ctx, r, tkt, frPriorDone)
+		customerSpoke, err := customerContactAfter(ctx, r, a.TenantID, tkt, frPriorDone)
 		if err != nil {
 			return err
 		}
@@ -351,10 +369,11 @@ func (s *Service) OnTicketEvent(ctx context.Context, tkt repo.Ticket, ev tickets
 		}
 		target := mins2ms(*m)
 		if existing, ok := byKind[kind]; ok {
-			if existing.State == "completed" {
+			reopen := reactivateCompleted(kind, existing.State, ev.Kind, ev.FromCategory, tkt.StatusCategory, tkt.FirstResponseAt)
+			if existing.State == "completed" && !reopen {
 				continue
 			}
-			if existing.PolicyID == policy.ID && (existing.State == "running" || existing.State == "paused") {
+			if !reopen && existing.PolicyID == policy.ID && (existing.State == "running" || existing.State == "paused") {
 				continue
 			}
 			// Compute elapsed business time on the prior timer so switching
@@ -445,11 +464,11 @@ func (s *Service) OnTicketEvent(ctx context.Context, tkt repo.Ticket, ev tickets
 // the answer is trivially yes: the staff response answering the ask answers
 // both phases at once. Once first_response already completed, first_fix waits
 // for the requester to speak again — a fix means answering their latest word.
-func customerContactAfter(ctx context.Context, r *repo.SLARoutes, tkt repo.Ticket, after *time.Time) (bool, error) {
+func customerContactAfter(ctx context.Context, r *repo.SLARoutes, tenantID string, tkt repo.Ticket, after *time.Time) (bool, error) {
 	if after == nil {
 		return true, nil
 	}
-	last, err := r.LastRequesterCommentAt(ctx, tkt.ID)
+	last, err := r.LastRequesterCommentAt(ctx, tenantID, tkt.ID)
 	if err != nil {
 		return false, err
 	}
@@ -500,4 +519,48 @@ func hasTimersForAll(timers []repo.SLATimerRow) bool {
 func jsonRound(v map[string]any) json.RawMessage {
 	b, _ := json.Marshal(v)
 	return b
+}
+
+// terminalCategory is a workflow category that ends the SLA clock.
+func terminalCategory(category string) bool {
+	switch category {
+	case "resolved", "closed", "canceled":
+		return true
+	default:
+		return false
+	}
+}
+
+// reactivateCompleted reports whether a completed timer should start a new
+// cycle. Resolving completes every running timer; leaving that final status
+// must re-seed them. A first response that was actually given stays completed.
+func reactivateCompleted(kind, state, eventKind, fromCategory, toCategory string, firstResponseAt *time.Time) bool {
+	if state != "completed" || eventKind != "transition" {
+		return false
+	}
+	if !terminalCategory(fromCategory) || terminalCategory(toCategory) {
+		return false
+	}
+	if kind == "first_response" && firstResponseAt != nil {
+		return false
+	}
+	return true
+}
+
+// FailureBackoff is how long a failed escalation waits before it may be
+// claimed again. attempts is the count before this failure is recorded.
+// 2^min(attempts,6) * 30s, matching repo.DeferTimer.
+func FailureBackoff(attempts int) time.Duration {
+	if attempts < 0 {
+		attempts = 0
+	}
+	if attempts > 6 {
+		attempts = 6
+	}
+	return time.Duration(int64(1)<<attempts) * 30 * time.Second
+}
+
+// NextFailureAt is the claim time after a failed escalation.
+func NextFailureAt(now time.Time, attempts int) time.Time {
+	return now.UTC().Add(FailureBackoff(attempts))
 }

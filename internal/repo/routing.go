@@ -217,7 +217,7 @@ func (r *Routing) SetGroupMembers(ctx context.Context, tenantID, groupID string,
 			return fmt.Errorf("routing: user %s: %w", userID, err)
 		}
 	}
-	if _, err := r.Q.Exec(ctx, `DELETE FROM group_members WHERE group_id = $1`, groupID); err != nil {
+	if _, err := r.Q.Exec(ctx, `DELETE FROM group_members WHERE tenant_id = $1 AND group_id = $2`, tenantID, groupID); err != nil {
 		return err
 	}
 	for userID, role := range roles {
@@ -241,7 +241,7 @@ type memberCandidate struct {
 
 // groupMembers is the shared iterator for the assignment strategies; deterministic
 // order (by user id) is what makes round-robin reproducible.
-func (r *Routing) groupMembers(ctx context.Context, groupID string) ([]memberCandidate, error) {
+func (r *Routing) groupMembers(ctx context.Context, tenantID, groupID string) ([]memberCandidate, error) {
 	rows, err := r.Q.Query(ctx, `
 		SELECT m.user_id,
 		       (SELECT count(*) FROM tickets t
@@ -249,8 +249,8 @@ func (r *Routing) groupMembers(ctx context.Context, groupID string) ([]memberCan
 		        WHERE t.assignee_id = m.user_id AND t.tenant_id = m.tenant_id
 		          AND st.category IN ('open','pending'))
 		FROM group_members m JOIN users u ON u.id = m.user_id AND u.is_active
-		WHERE m.group_id = $1
-		ORDER BY m.user_id`, groupID)
+		WHERE m.tenant_id = $1 AND m.group_id = $2
+		ORDER BY m.user_id`, tenantID, groupID)
 	if err != nil {
 		return nil, err
 	}
@@ -268,17 +268,17 @@ func (r *Routing) groupMembers(ctx context.Context, groupID string) ([]memberCan
 
 // TakeRoundRobin advances the group's counter (row-locked, so concurrent routing
 // interleaves instead of piling on one person) and returns who is next.
-func (r *Routing) TakeRoundRobin(ctx context.Context, groupID string) (string, error) {
+func (r *Routing) TakeRoundRobin(ctx context.Context, tenantID, groupID string) (string, error) {
 	var counter int64
 	err := r.Q.QueryRow(ctx, `
-		UPDATE groups SET rr_counter = rr_counter + 1 WHERE id = $1 RETURNING rr_counter`, groupID).Scan(&counter)
+		UPDATE groups SET rr_counter = rr_counter + 1 WHERE tenant_id = $1 AND id = $2 RETURNING rr_counter`, tenantID, groupID).Scan(&counter)
 	if db.IsNotFound(err) {
 		return "", ErrGroupNotFound
 	}
 	if err != nil {
 		return "", err
 	}
-	members, err := r.groupMembers(ctx, groupID)
+	members, err := r.groupMembers(ctx, tenantID, groupID)
 	if err != nil || len(members) == 0 {
 		return "", err
 	}
@@ -287,16 +287,16 @@ func (r *Routing) TakeRoundRobin(ctx context.Context, groupID string) (string, e
 
 // PeekRoundRobin predicts TakeRoundRobin's next result without advancing the
 // group's counter. It is used by the routing simulator.
-func (r *Routing) PeekRoundRobin(ctx context.Context, groupID string) (string, error) {
+func (r *Routing) PeekRoundRobin(ctx context.Context, tenantID, groupID string) (string, error) {
 	var counter int64
-	err := r.Q.QueryRow(ctx, `SELECT rr_counter FROM groups WHERE id = $1`, groupID).Scan(&counter)
+	err := r.Q.QueryRow(ctx, `SELECT rr_counter FROM groups WHERE tenant_id = $1 AND id = $2`, tenantID, groupID).Scan(&counter)
 	if db.IsNotFound(err) {
 		return "", ErrGroupNotFound
 	}
 	if err != nil {
 		return "", err
 	}
-	members, err := r.groupMembers(ctx, groupID)
+	members, err := r.groupMembers(ctx, tenantID, groupID)
 	if err != nil || len(members) == 0 {
 		return "", err
 	}
@@ -305,8 +305,8 @@ func (r *Routing) PeekRoundRobin(ctx context.Context, groupID string) (string, e
 
 // LeastLoadedMember picks whoever has the fewest open assigned tickets; ties break
 // by user id so the choice is deterministic and testable.
-func (r *Routing) LeastLoadedMember(ctx context.Context, groupID string) (string, error) {
-	members, err := r.groupMembers(ctx, groupID)
+func (r *Routing) LeastLoadedMember(ctx context.Context, tenantID, groupID string) (string, error) {
+	members, err := r.groupMembers(ctx, tenantID, groupID)
 	if err != nil || len(members) == 0 {
 		return "", err
 	}
@@ -320,11 +320,11 @@ func (r *Routing) LeastLoadedMember(ctx context.Context, groupID string) (string
 }
 
 // GroupLead returns the group's lead, if any.
-func (r *Routing) GroupLead(ctx context.Context, groupID string) (string, error) {
+func (r *Routing) GroupLead(ctx context.Context, tenantID, groupID string) (string, error) {
 	var userID string
 	err := r.Q.QueryRow(ctx, `
 		SELECT m.user_id FROM group_members m JOIN users u ON u.id = m.user_id AND u.is_active
-		WHERE m.group_id = $1 AND m.member_role = 'lead' LIMIT 1`, groupID).Scan(&userID)
+		WHERE m.tenant_id = $1 AND m.group_id = $2 AND m.member_role = 'lead' LIMIT 1`, tenantID, groupID).Scan(&userID)
 	if db.IsNotFound(err) {
 		return "", nil
 	}
@@ -332,9 +332,9 @@ func (r *Routing) GroupLead(ctx context.Context, groupID string) (string, error)
 }
 
 // GroupOnCall loads the rotation blob and strategy for a group.
-func (r *Routing) GroupOnCall(ctx context.Context, groupID string) (json.RawMessage, error) {
+func (r *Routing) GroupOnCall(ctx context.Context, tenantID, groupID string) (json.RawMessage, error) {
 	var raw json.RawMessage
-	err := r.Q.QueryRow(ctx, `SELECT on_call FROM groups WHERE id = $1`, groupID).Scan(&raw)
+	err := r.Q.QueryRow(ctx, `SELECT on_call FROM groups WHERE tenant_id = $1 AND id = $2`, tenantID, groupID).Scan(&raw)
 	if db.IsNotFound(err) {
 		return nil, ErrGroupNotFound
 	}
@@ -362,11 +362,11 @@ func (r *Routing) UserGroupIDs(ctx context.Context, tenantID, userID string) ([]
 }
 
 // MemberOf reports whether the user is in the group (used to gate queue inboxes).
-func (r *Routing) MemberOf(ctx context.Context, groupID, userID string) (bool, error) {
+func (r *Routing) MemberOf(ctx context.Context, tenantID, groupID, userID string) (bool, error) {
 	var ok bool
 	err := r.Q.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM group_members WHERE group_id = $1 AND user_id = $2::uuid)`,
-		groupID, userID).Scan(&ok)
+		`SELECT EXISTS(SELECT 1 FROM group_members WHERE tenant_id = $1 AND group_id = $2 AND user_id = $3::uuid)`,
+		tenantID, groupID, userID).Scan(&ok)
 	return ok, err
 }
 
@@ -561,7 +561,9 @@ func (r *Routing) RouteTicket(ctx context.Context, in RouteTicketArgs) (bool, er
 		push("group_id = $%d::uuid", *in.GroupID)
 	}
 	if in.AssigneeID != nil {
-		push("assignee_id = $%d::uuid", *in.AssigneeID)
+		// Keep an assignee that is already set. Routing fills an empty slot;
+		// it does not take a ticket away from the person working it.
+		push("assignee_id = CASE WHEN assignee_id IS NULL THEN $%d::uuid ELSE assignee_id END", *in.AssigneeID)
 	}
 	if in.Priority != "" {
 		push("priority = $%d", in.Priority)
@@ -755,6 +757,28 @@ func (r *Routing) ListRuleExecutions(ctx context.Context, tenantID, ticketID str
 			return nil, err
 		}
 		out = append(out, ex)
+	}
+	return out, rows.Err()
+}
+
+// TenantsWithHourlyAutomations lists tenants that have an active hourly rule.
+// The worker calls this outside a tenant transaction; RLS is not bound.
+func (r *Routing) TenantsWithHourlyAutomations(ctx context.Context) ([]string, error) {
+	rows, err := r.Q.Query(ctx, `
+		SELECT DISTINCT tenant_id::text
+		FROM automation_rules
+		WHERE is_active AND trigger = 'schedule_hourly'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
 	}
 	return out, rows.Err()
 }

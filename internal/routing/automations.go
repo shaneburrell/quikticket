@@ -206,25 +206,23 @@ func (s *Service) runAutomationsForTicket(ctx context.Context, a tenant.Actor, t
 				appliedChanges["group"] = g.Name
 			}
 		}
-		strategy := strings.ToLower(strings.TrimSpace(act.Assign))
-		if group == nil && routeArgs.GroupID != nil && strategyNeedsGroup(strategy) {
+		rawAssign := strings.ToLower(strings.TrimSpace(act.Assign))
+		if group == nil && routeArgs.GroupID != nil && strategyNeedsGroup(rawAssign) {
 			if g, err := r.GetGroup(ctx, a.TenantID, *routeArgs.GroupID); err == nil && g.IsActive {
 				group = &g
 			}
 		}
-		if group == nil && tkt.GroupID != "" && strategyNeedsGroup(strategy) {
+		if group == nil && tkt.GroupID != "" && strategyNeedsGroup(rawAssign) {
 			if g, err := r.GetGroup(ctx, a.TenantID, tkt.GroupID); err == nil && g.IsActive {
 				group = &g
 			}
 		}
-		if strategy == "" || strategy == "group_strategy" {
-			if group != nil {
-				strategy = group.Strategy
-			} else {
-				strategy = "keep"
-			}
+		groupStrategy := ""
+		if group != nil {
+			groupStrategy = group.Strategy
 		}
-		if strategy != "keep" {
+		strategy, runAssign := AssignStrategy(act.Assign, groupStrategy)
+		if runAssign && !AssigneeSet(tkt.AssigneeID) {
 			userID, err := s.pickGroupAssignee(ctx, a.TenantID, r, group, strategy)
 			if err != nil {
 				return tkt, err
@@ -258,13 +256,26 @@ func (s *Service) runAutomationsForTicket(ctx context.Context, a tenant.Actor, t
 		}
 
 		patch := map[string]any{}
+		commentWithStatus := false
 		if act.Status != "" && !strings.EqualFold(act.Status, snap.Ticket["status"]) {
-			stName := strings.ToLower(strings.TrimSpace(act.Status))
-			if st, err := tRepo.Status(ctx, a.TenantID, tkt.TicketTypeID, stName); err == nil {
-				patch["status"] = st.Name
-				apply("status", st.Name)
-				apply("status_category", st.Category)
-				appliedChanges["status"] = st.Name
+			if s.transitions == nil {
+				return tkt, fmt.Errorf("routing: status action requires the ticket workflow")
+			}
+			moved, _, err := s.transitions.SystemTransition(ctx, tkt.ID, tickets.TransitionInput{
+				To:         act.Status,
+				Comment:    strings.TrimSpace(act.Comment),
+				Visibility: "public",
+			})
+			if err != nil {
+				return tkt, err
+			}
+			tkt = moved
+			apply("status", tkt.Status)
+			apply("status_category", tkt.StatusCategory)
+			appliedChanges["status"] = tkt.Status
+			if strings.TrimSpace(act.Comment) != "" {
+				commentWithStatus = true
+				appliedChanges["comment"] = strings.TrimSpace(act.Comment)
 			}
 		}
 		if len(act.AddTags) > 0 {
@@ -282,7 +293,7 @@ func (s *Service) runAutomationsForTicket(ctx context.Context, a tenant.Actor, t
 				tkt = updated
 			}
 		}
-		if body := strings.TrimSpace(act.Comment); body != "" {
+		if body := strings.TrimSpace(act.Comment); body != "" && !commentWithStatus {
 			if _, err := tRepo.AddComment(ctx, a.TenantID, tkt.ID, a.UserID, body, "public", "comment", a.Email); err == nil {
 				appliedChanges["comment"] = body
 			}
@@ -316,11 +327,11 @@ func (s *Service) pickGroupAssignee(ctx context.Context, tenantID string, r *rep
 	)
 	switch strategy {
 	case "lead":
-		userID, err = r.GroupLead(ctx, group.ID)
+		userID, err = r.GroupLead(ctx, tenantID, group.ID)
 	case "round_robin":
-		userID, err = r.TakeRoundRobin(ctx, group.ID)
+		userID, err = r.TakeRoundRobin(ctx, tenantID, group.ID)
 	case "least_loaded":
-		userID, err = r.LeastLoadedMember(ctx, group.ID)
+		userID, err = r.LeastLoadedMember(ctx, tenantID, group.ID)
 	case "on_call":
 		shiftID, _ := repo.NewOncall(db.QuerierFrom(ctx, s.pool)).
 			AssignedOncallUser(ctx, tenantID, group.ID, s.clk())
@@ -332,7 +343,7 @@ func (s *Service) pickGroupAssignee(ctx context.Context, tenantID string, r *rep
 			}
 		}
 		if userID == "" && err == nil {
-			if raw, e := r.GroupOnCall(ctx, group.ID); e != nil {
+			if raw, e := r.GroupOnCall(ctx, tenantID, group.ID); e != nil {
 				err = e
 			} else {
 				userID = CurrentOnCall(raw, s.clk())
@@ -363,11 +374,11 @@ func (s *Service) previewGroupAssignee(ctx context.Context, tenantID string, r *
 	)
 	switch strategy {
 	case "lead":
-		userID, err = r.GroupLead(ctx, group.ID)
+		userID, err = r.GroupLead(ctx, tenantID, group.ID)
 	case "round_robin":
-		userID, err = r.PeekRoundRobin(ctx, group.ID)
+		userID, err = r.PeekRoundRobin(ctx, tenantID, group.ID)
 	case "least_loaded":
-		userID, err = r.LeastLoadedMember(ctx, group.ID)
+		userID, err = r.LeastLoadedMember(ctx, tenantID, group.ID)
 	case "on_call":
 		shiftID, _ := repo.NewOncall(db.QuerierFrom(ctx, s.pool)).
 			AssignedOncallUser(ctx, tenantID, group.ID, s.clk())
@@ -379,7 +390,7 @@ func (s *Service) previewGroupAssignee(ctx context.Context, tenantID string, r *
 			}
 		}
 		if userID == "" && err == nil {
-			if raw, loadErr := r.GroupOnCall(ctx, group.ID); loadErr != nil {
+			if raw, loadErr := r.GroupOnCall(ctx, tenantID, group.ID); loadErr != nil {
 				err = loadErr
 			} else {
 				userID = CurrentOnCall(raw, s.clk())
@@ -419,42 +430,44 @@ func mergeTags(a, b []string) []string {
 // RunScheduledAutomations evaluates active schedule_hourly automation rules
 // across open/pending/resolved tickets for all tenants.
 func (s *Service) RunScheduledAutomations(ctx context.Context) error {
-	rows, err := s.pool.Query(ctx, `SELECT DISTINCT tenant_id::text FROM automation_rules WHERE is_active AND trigger = 'schedule_hourly'`)
+	tenants, err := s.repo(ctx).TenantsWithHourlyAutomations(ctx)
 	if err != nil {
 		return err
 	}
-	var tenants []string
-	for rows.Next() {
-		var tid string
-		if err := rows.Scan(&tid); err != nil {
-			rows.Close()
-			return err
-		}
-		tenants = append(tenants, tid)
-	}
-	rows.Close()
-
 	for _, tid := range tenants {
-		_ = db.RunInTenantTx(ctx, s.pool, tid, func(ctx context.Context, q db.Querier) error {
-			tRepo := repo.NewTickets(q)
-			tkts, _, _, err := tRepo.SearchTickets(ctx, repo.TicketFilter{
-				TenantID: tid,
-				Limit:    100,
-			})
+		after := ""
+		sysActor := tenant.Actor{TenantID: tid, Email: "automation@system", Via: "worker"}
+		for {
+			ids, err := repo.NewTickets(db.QuerierFrom(ctx, s.pool)).NextScheduledTicketIDs(ctx, tid, after, 100)
 			if err != nil {
-				return err
+				s.log.Error("scheduled automation page", "tenant", tid, "err", err)
+				break
 			}
-			sysActor := tenant.Actor{TenantID: tid, Email: "automation@system", Via: "worker"}
-			for _, tkt := range tkts {
-				if tkt.StatusCategory == "closed" || tkt.StatusCategory == "canceled" {
-					continue
-				}
-				if _, err := s.runAutomationsForTicket(ctx, sysActor, tkt, "schedule_hourly"); err != nil {
+			if len(ids) == 0 {
+				break
+			}
+			for _, id := range ids {
+				after = id
+				tctx := tenant.WithActor(ctx, sysActor)
+				err := db.RunInTenantTx(tctx, s.pool, tid, func(ctx context.Context, q db.Querier) error {
+					tkt, err := repo.NewTickets(q).GetTicket(ctx, tid, id, "")
+					if err != nil {
+						return err
+					}
+					if tkt.StatusCategory == "closed" || tkt.StatusCategory == "canceled" {
+						return nil
+					}
+					_, err = s.runAutomationsForTicket(ctx, sysActor, tkt, "schedule_hourly")
 					return err
+				})
+				if err != nil {
+					s.log.Error("scheduled automation", "tenant", tid, "ticket", id, "err", err)
 				}
 			}
-			return nil
-		})
+			if len(ids) < 100 {
+				break
+			}
+		}
 	}
 	return nil
 }
@@ -614,20 +627,18 @@ func (s *Service) SimulateRouting(ctx context.Context, in SimulateInput) (Simula
 				applied["group"] = g.Name
 			}
 		}
-		strategy := strings.ToLower(strings.TrimSpace(act.Assign))
-		if group == nil && snap.Ticket["group_id"] != "" && strategyNeedsGroup(strategy) {
+		rawAssign := strings.ToLower(strings.TrimSpace(act.Assign))
+		if group == nil && snap.Ticket["group_id"] != "" && strategyNeedsGroup(rawAssign) {
 			if g, err := r.GetGroup(ctx, a.TenantID, snap.Ticket["group_id"]); err == nil && g.IsActive {
 				group = &g
 			}
 		}
-		if strategy == "" || strategy == "group_strategy" {
-			if group != nil {
-				strategy = group.Strategy
-			} else {
-				strategy = "keep"
-			}
+		groupStrategy := ""
+		if group != nil {
+			groupStrategy = group.Strategy
 		}
-		if strategy != "keep" && !assigneeSet && group != nil {
+		strategy, runAssign := AssignStrategy(act.Assign, groupStrategy)
+		if runAssign && !assigneeSet && group != nil {
 			uid, err := s.previewGroupAssignee(ctx, a.TenantID, r, group, strategy)
 			if err != nil {
 				return SimulationResult{}, err

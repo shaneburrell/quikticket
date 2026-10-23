@@ -335,7 +335,22 @@ func (r *SLARoutes) InsertTimer(ctx context.Context, t SLATimerRow) (string, err
 		INSERT INTO sla_timers (tenant_id, ticket_id, policy_id, kind, anchor_at, target_ms,
 			remaining_ms, state, due_at, warn_at, paused_at, completed_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-		ON CONFLICT (ticket_id, kind) DO NOTHING
+		ON CONFLICT (ticket_id, kind) DO UPDATE SET
+			policy_id = EXCLUDED.policy_id,
+			anchor_at = EXCLUDED.anchor_at,
+			target_ms = EXCLUDED.target_ms,
+			remaining_ms = EXCLUDED.remaining_ms,
+			state = EXCLUDED.state,
+			due_at = EXCLUDED.due_at,
+			warn_at = EXCLUDED.warn_at,
+			paused_at = EXCLUDED.paused_at,
+			completed_at = EXCLUDED.completed_at,
+			warned_at = NULL,
+			fail_attempts = 0,
+			next_attempt_at = NULL,
+			updated_at = clock_timestamp()
+		WHERE sla_timers.state <> 'completed'
+		  AND sla_timers.breached_at IS NULL
 		RETURNING id`,
 		t.TenantID, t.TicketID, t.PolicyID, t.Kind, t.AnchorAt, t.TargetMs,
 		t.RemainingMs, t.State, t.DueAt, t.WarnAt, t.PausedAt, t.CompletedAt).Scan(&id)
@@ -351,8 +366,9 @@ func (r *SLARoutes) ReplaceTimer(ctx context.Context, id string, t SLATimerRow) 
 	_, err := r.Q.Exec(ctx, `
 		UPDATE sla_timers
 		SET policy_id = $2, anchor_at = $3, target_ms = $4, remaining_ms = $5,
-		    state = $6, due_at = $7, warn_at = $8, warned_at = NULL, breached_at = NULL, paused_at = $9
-		WHERE id = $1 AND state IN ('running', 'paused', 'cancelled')`,
+		    state = $6, due_at = $7, warn_at = $8, warned_at = NULL, breached_at = NULL,
+		    paused_at = $9, completed_at = NULL, fail_attempts = 0, next_attempt_at = NULL
+		WHERE id = $1 AND state IN ('running', 'paused', 'cancelled', 'completed')`,
 		id, t.PolicyID, t.AnchorAt, t.TargetMs, t.RemainingMs, t.State, t.DueAt, t.WarnAt, t.PausedAt)
 	return err
 }
@@ -390,6 +406,38 @@ func (r *SLARoutes) MarkTimerBreached(ctx context.Context, id string, at time.Ti
 		return ErrSLATimerNotFound // someone else claimed this breach first
 	}
 	return nil
+}
+
+// PriorityRaises reports whether next is strictly more severe than current.
+// Escalation uses it so a breach cannot demote a ticket.
+func PriorityRaises(current, next string) bool {
+	rank := func(p string) int {
+		switch strings.ToLower(strings.TrimSpace(p)) {
+		case "critical":
+			return 4
+		case "high":
+			return 3
+		case "medium":
+			return 2
+		case "low":
+			return 1
+		default:
+			return 0
+		}
+	}
+	return rank(next) > rank(current)
+}
+
+// DeferTimer records a failed escalation attempt and pushes the timer out of
+// the claim window. The delay matches sla.FailureBackoff: 2^min(attempts,6) * 30s
+// using the pre-increment attempt count.
+func (r *SLARoutes) DeferTimer(ctx context.Context, id string) error {
+	_, err := r.Q.Exec(ctx, `
+		UPDATE sla_timers
+		SET next_attempt_at = clock_timestamp() + (power(2, LEAST(fail_attempts, 6))::int * interval '30 seconds'),
+		    fail_attempts = fail_attempts + 1
+		WHERE id = $1::uuid`, id)
+	return err
 }
 
 func (r *SLARoutes) MarkTimerWarned(ctx context.Context, id string, at time.Time) error {
@@ -498,16 +546,22 @@ func scanTimers(rows pgx.Rows) ([]SLATimerRow, error) {
 // claimDueTimers atomically grabs running timers whose clock hit (kind=breach)
 // or whose warning point passed (kind=warn), one row lock per timer.
 func (r *SLARoutes) claimDueTimers(ctx context.Context, kind string, limit int) ([]SLATimerRow, error) {
-	where := "t.state = 'running' AND t.breached_at IS NULL AND t.due_at <= clock_timestamp()"
+	where := `t.state = 'running' AND t.breached_at IS NULL AND t.due_at <= clock_timestamp()
+		AND (t.next_attempt_at IS NULL OR t.next_attempt_at <= clock_timestamp())
+		AND ts.category NOT IN ('resolved', 'closed', 'canceled')`
 	if kind == "warn" {
-		where = "t.state = 'running' AND t.warned_at IS NULL AND t.warn_at <= clock_timestamp() AND t.due_at > clock_timestamp()"
+		where = `t.state = 'running' AND t.warned_at IS NULL AND t.warn_at <= clock_timestamp() AND t.due_at > clock_timestamp()
+		AND (t.next_attempt_at IS NULL OR t.next_attempt_at <= clock_timestamp())
+		AND ts.category NOT IN ('resolved', 'closed', 'canceled')`
 	}
 	rows, err := r.Q.Query(ctx, `
 		WITH picked AS (
 			SELECT t.id FROM sla_timers t
+			JOIN tickets tk ON tk.id = t.ticket_id
+			JOIN ticket_statuses ts ON ts.ticket_type_id = tk.ticket_type_id AND ts.name = tk.status
 			WHERE `+where+`
 			ORDER BY t.due_at NULLS LAST
-			FOR UPDATE SKIP LOCKED
+			FOR UPDATE OF t SKIP LOCKED
 			LIMIT $1
 		)
 		SELECT t.id, t.tenant_id, t.ticket_id, tk.number, tk.title, ts.category,
@@ -583,11 +637,22 @@ func (r *SLARoutes) EscalateTicket(ctx context.Context, tenantID, ticketID, acto
 		sets = append(sets, fmt.Sprintf(expr, idx))
 	}
 	if priority != "" {
-		add("priority = $%d", priority)
+		var current string
+		if err := r.Q.QueryRow(ctx, `SELECT priority FROM tickets WHERE tenant_id = $1 AND id = $2::uuid`, tenantID, ticketID).Scan(&current); err != nil {
+			return err
+		}
+		// A breach may raise priority. It must not demote a ticket that is
+		// already more severe than the policy's escalate_priority.
+		if PriorityRaises(current, priority) {
+			add("priority = $%d", priority)
+		}
 	}
 	if groupName != "" {
 		add(`group_id = COALESCE((SELECT id FROM groups WHERE tenant_id = $1 AND name = $%d), group_id)`, groupName)
-		add(`queue_id = COALESCE((SELECT id FROM queues WHERE tenant_id = $1 AND group_id = (SELECT id FROM groups WHERE tenant_id = $1 AND name = $%d)), queue_id)`, groupName)
+		// A group can own more than one queue. The unscoped subquery raises
+		// 21000 and the timer stays due forever. Take the lowest sort, then
+		// the oldest, then the id.
+		add(`queue_id = COALESCE((SELECT q.id FROM queues q WHERE q.tenant_id = $1 AND q.group_id = (SELECT id FROM groups WHERE tenant_id = $1 AND name = $%d) ORDER BY q.sort, q.created_at, q.id LIMIT 1), queue_id)`, groupName)
 	}
 	if len(sets) == 0 {
 		return nil
@@ -655,12 +720,12 @@ func (r *SLARoutes) TimerForTicketKind(ctx context.Context, tenantID, ticketID, 
 
 // LastRequesterCommentAt finds the newest public reply by the requester (the gate
 // for first_fix: a fix means fixing the *customer's* latest word).
-func (r *SLARoutes) LastRequesterCommentAt(ctx context.Context, ticketID string) (*time.Time, error) {
+func (r *SLARoutes) LastRequesterCommentAt(ctx context.Context, tenantID, ticketID string) (*time.Time, error) {
 	var t *time.Time
 	err := r.Q.QueryRow(ctx, `
 		SELECT max(c.created_at) FROM ticket_comments c
-		JOIN tickets tk ON tk.id = c.ticket_id
-		WHERE c.ticket_id = $1 AND c.visibility = 'public' AND tk.requester_id = c.author_id`, ticketID).Scan(&t)
+		JOIN tickets tk ON tk.id = c.ticket_id AND tk.tenant_id = c.tenant_id
+		WHERE c.tenant_id = $1 AND c.ticket_id = $2 AND c.visibility = 'public' AND tk.requester_id = c.author_id`, tenantID, ticketID).Scan(&t)
 	if db.IsNotFound(err) {
 		return nil, nil
 	}

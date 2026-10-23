@@ -26,6 +26,22 @@ type Service struct {
 	pool *pgxpool.Pool
 	log  *slog.Logger
 	clk  func() time.Time
+	// transitions applies automation status actions through the ticket workflow.
+	// Nil until tickets.SetRouter binds this service back to the ticket service.
+	transitions ticketTransitioner
+}
+
+// ticketTransitioner is the ticket workflow, implemented by tickets.Service.
+type ticketTransitioner interface {
+	SystemTransition(ctx context.Context, idOrNumber string, in tickets.TransitionInput) (repo.Ticket, tickets.TransitionView, error)
+}
+
+// BindTicketTransitions wires status actions to the ticket workflow. The
+// parameter is any so tickets.SetRouter can pass itself without an import cycle.
+func (s *Service) BindTicketTransitions(t any) {
+	if tr, ok := t.(ticketTransitioner); ok {
+		s.transitions = tr
+	}
 }
 
 // New builds the routing service.
@@ -138,14 +154,24 @@ func (s *Service) UpsertGroup(ctx context.Context, name string, in GroupInput) (
 	if in.IsActive != nil {
 		active = *in.IsActive
 	}
-	g, err := s.repo(ctx).UpsertGroup(ctx, a.TenantID, name, in.Description, in.Strategy, in.OnCall, active)
+	var g repo.Group
+	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		rr := repo.NewRouting(q)
+		var uerr error
+		g, uerr = rr.UpsertGroup(ctx, a.TenantID, name, in.Description, in.Strategy, in.OnCall, active)
+		if uerr != nil {
+			return uerr
+		}
+		if in.Members == nil {
+			return nil
+		}
+		if uerr = rr.SetGroupMembers(ctx, a.TenantID, g.ID, roles); uerr != nil {
+			return fmt.Errorf("routing: members: %w", uerr)
+		}
+		return nil
+	})
 	if err != nil {
 		return GroupDetail{}, err
-	}
-	if in.Members != nil {
-		if err := s.repo(ctx).SetGroupMembers(ctx, a.TenantID, g.ID, roles); err != nil {
-			return GroupDetail{}, fmt.Errorf("routing: members: %w", err)
-		}
 	}
 	return s.GetGroupAdmin(ctx, a, g.ID)
 }
@@ -180,8 +206,14 @@ func (s *Service) ReplaceMembers(ctx context.Context, groupKey string, members [
 	if err != nil {
 		return GroupDetail{}, err
 	}
-	if err := s.repo(ctx).SetGroupMembers(ctx, a.TenantID, g.ID, roles); err != nil {
-		return GroupDetail{}, fmt.Errorf("routing: members: %w", err)
+	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		if uerr := repo.NewRouting(q).SetGroupMembers(ctx, a.TenantID, g.ID, roles); uerr != nil {
+			return fmt.Errorf("routing: members: %w", uerr)
+		}
+		return nil
+	})
+	if err != nil {
+		return GroupDetail{}, err
 	}
 	return s.GetGroupAdmin(ctx, a, g.ID)
 }
@@ -268,7 +300,7 @@ func notTenantMember(err error) bool {
 // (its strategy, roster, or rotation). keep does not.
 func strategyNeedsGroup(strategy string) bool {
 	switch strategy {
-	case "", "group_strategy", "lead", "round_robin", "least_loaded", "on_call":
+	case "group_strategy", "lead", "round_robin", "least_loaded", "on_call":
 		return true
 	default:
 		return false
@@ -357,7 +389,13 @@ func (s *Service) UpsertQueue(ctx context.Context, name string, in QueueInput) (
 	if in.Sort == 0 {
 		in.Sort = 100
 	}
-	return s.repo(ctx).UpsertQueue(ctx, a.TenantID, name, in.Description, groupID, in.Sort, active, restricted)
+	var out repo.Queue
+	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		var uerr error
+		out, uerr = repo.NewRouting(q).UpsertQueue(ctx, a.TenantID, name, in.Description, groupID, in.Sort, active, restricted)
+		return uerr
+	})
+	return out, err
 }
 
 // DeleteQueue removes a queue.
@@ -369,7 +407,9 @@ func (s *Service) DeleteQueue(ctx context.Context, id string) error {
 	if err := authz.Require(ctx, authz.RoutingManage); err != nil {
 		return err
 	}
-	return s.repo(ctx).DeleteQueue(ctx, a.TenantID, id)
+	return db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		return repo.NewRouting(q).DeleteQueue(ctx, a.TenantID, id)
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -433,12 +473,18 @@ func (s *Service) UpsertRule(ctx context.Context, name string, in RuleInput) (re
 	if in.Sort == 0 {
 		in.Sort = 100
 	}
-	return s.repo(ctx).UpsertRoutingRule(ctx, a.TenantID, repo.RoutingRule{
-		Name: name, Description: in.Description, Sort: in.Sort, IsActive: active,
-		StopOnMatch: stop,
-		Conditions:  tickets.MarshalConditions(conds),
-		Actions:     MarshalActions(in.Actions),
+	var out repo.RoutingRule
+	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		var uerr error
+		out, uerr = repo.NewRouting(q).UpsertRoutingRule(ctx, a.TenantID, repo.RoutingRule{
+			Name: name, Description: in.Description, Sort: in.Sort, IsActive: active,
+			StopOnMatch: stop,
+			Conditions:  tickets.MarshalConditions(conds),
+			Actions:     MarshalActions(in.Actions),
+		})
+		return uerr
 	})
+	return out, err
 }
 
 // DeleteRule removes one rule.
@@ -450,7 +496,9 @@ func (s *Service) DeleteRule(ctx context.Context, id string) error {
 	if err := authz.Require(ctx, authz.RoutingManage); err != nil {
 		return err
 	}
-	return s.repo(ctx).DeleteRoutingRule(ctx, a.TenantID, id)
+	return db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		return repo.NewRouting(q).DeleteRoutingRule(ctx, a.TenantID, id)
+	})
 }
 
 // ErrInvalid marks input failures handlers should answer with 400.
@@ -483,6 +531,7 @@ func (s *Service) ApplyOnCreate(ctx context.Context, tkt repo.Ticket) (repo.Tick
 	// Conditions may reference queue/group set by earlier rules; mutate the snapshot
 	// as actions land so later rules see the same state a human would.
 	apply := func(key, val string) { snap.Ticket[key] = val }
+	var sides []createSide
 
 	for _, rule := range rules {
 		if !rule.IsActive {
@@ -522,37 +571,41 @@ func (s *Service) ApplyOnCreate(ctx context.Context, tkt repo.Ticket) (repo.Tick
 			}
 		}
 
-		strategy := strings.ToLower(strings.TrimSpace(act.Assign))
+		rawAssign := strings.ToLower(strings.TrimSpace(act.Assign))
 		// group is per iteration. When an earlier rule already chose the
-		// group, reload that id so lead/round_robin/least_loaded/on_call can
-		// assign inside it.
-		if group == nil && args.GroupID != nil && strategyNeedsGroup(strategy) {
+		// group, reload that id so an explicit assign action can use it.
+		if group == nil && args.GroupID != nil && strategyNeedsGroup(rawAssign) {
 			if g, err := r.GetGroup(ctx, a.TenantID, *args.GroupID); err == nil && g.IsActive {
 				group = &g
 			}
 		}
-		if strategy == "" || strategy == "group_strategy" {
-			if group != nil {
-				strategy = group.Strategy
-			} else {
-				strategy = "keep"
+		if group == nil && tkt.GroupID != "" && strategyNeedsGroup(rawAssign) {
+			if g, err := r.GetGroup(ctx, a.TenantID, tkt.GroupID); err == nil && g.IsActive {
+				group = &g
 			}
 		}
-		if strategy != "keep" && args.AssigneeID == nil {
+		groupStrategy := ""
+		if group != nil {
+			groupStrategy = group.Strategy
+		}
+		strategy, runAssign := AssignStrategy(act.Assign, groupStrategy)
+		// An existing assignee is left alone, and a rule with no assign action
+		// does not adopt the group's strategy.
+		if runAssign && args.AssigneeID == nil && !AssigneeSet(tkt.AssigneeID) {
 			userID := ""
 			var err error
 			switch strategy {
 			case "lead":
 				if group != nil {
-					userID, err = r.GroupLead(ctx, group.ID)
+					userID, err = r.GroupLead(ctx, a.TenantID, group.ID)
 				}
 			case "round_robin":
 				if group != nil {
-					userID, err = r.TakeRoundRobin(ctx, group.ID)
+					userID, err = r.TakeRoundRobin(ctx, a.TenantID, group.ID)
 				}
 			case "least_loaded":
 				if group != nil {
-					userID, err = r.LeastLoadedMember(ctx, group.ID)
+					userID, err = r.LeastLoadedMember(ctx, a.TenantID, group.ID)
 				}
 			case "on_call":
 				if group != nil {
@@ -570,7 +623,7 @@ func (s *Service) ApplyOnCreate(ctx context.Context, tkt repo.Ticket) (repo.Tick
 						}
 					}
 					if userID == "" && err == nil {
-						raw, e := r.GroupOnCall(ctx, group.ID)
+						raw, e := r.GroupOnCall(ctx, a.TenantID, group.ID)
 						if e != nil {
 							err = e
 						} else {
@@ -620,6 +673,14 @@ func (s *Service) ApplyOnCreate(ctx context.Context, tkt repo.Ticket) (repo.Tick
 			appliedChanges["fields"] = act.Fields
 		}
 
+		if act.Status != "" || len(act.AddTags) > 0 || strings.TrimSpace(act.Comment) != "" {
+			sides = append(sides, createSide{
+				Status:  act.Status,
+				Comment: strings.TrimSpace(act.Comment),
+				Tags:    act.AddTags,
+			})
+		}
+
 		appliedJSON, _ := json.Marshal(appliedChanges)
 		_ = r.InsertRuleExecution(ctx, a.TenantID, repo.RuleExecution{
 			TicketID: tkt.ID, Phase: "routing", RuleID: &ruleID, RuleName: rule.Name,
@@ -635,10 +696,62 @@ func (s *Service) ApplyOnCreate(ctx context.Context, tkt repo.Ticket) (repo.Tick
 	if err != nil {
 		return tkt, err
 	}
-	if !changed {
+	if changed {
+		reloaded, err := repo.NewTickets(db.QuerierFrom(ctx, s.pool)).GetTicket(ctx, a.TenantID, tkt.ID, "")
+		if err != nil {
+			return tkt, err
+		}
+		tkt = reloaded
+	}
+	return s.applyCreateSides(ctx, a, tkt, sides)
+}
+
+type createSide struct {
+	Status  string
+	Comment string
+	Tags    []string
+}
+
+// applyCreateSides runs status, tag, and comment actions that RouteTicket does
+// not own. Status goes through the ticket workflow so resolved_at, activity,
+// and SLA stay consistent. A status or tag action with no transitioner is an
+// error rather than a silent no-op.
+func (s *Service) applyCreateSides(ctx context.Context, a tenant.Actor, tkt repo.Ticket, sides []createSide) (repo.Ticket, error) {
+	if len(sides) == 0 {
 		return tkt, nil
 	}
-	return repo.NewTickets(db.QuerierFrom(ctx, s.pool)).GetTicket(ctx, a.TenantID, tkt.ID, "")
+	tRepo := repo.NewTickets(db.QuerierFrom(ctx, s.pool))
+	for _, side := range sides {
+		if len(side.Tags) > 0 {
+			merged := mergeTags(tkt.Tags, side.Tags)
+			updated, err := tRepo.UpdateTicket(ctx, a.TenantID, tkt.ID, map[string]any{"tags": merged})
+			if err != nil {
+				return tkt, err
+			}
+			tkt = updated
+		}
+		comment := strings.TrimSpace(side.Comment)
+		status := strings.TrimSpace(side.Status)
+		if status != "" && !strings.EqualFold(status, tkt.Status) {
+			if s.transitions == nil {
+				return tkt, fmt.Errorf("routing: status action requires the ticket workflow")
+			}
+			moved, _, err := s.transitions.SystemTransition(ctx, tkt.ID, tickets.TransitionInput{
+				To: status, Comment: comment, Visibility: "public",
+			})
+			if err != nil {
+				return tkt, err
+			}
+			tkt = moved
+			continue
+		}
+		if comment != "" {
+			if _, err := tRepo.AddComment(ctx, a.TenantID, tkt.ID, a.UserID, comment, "public", "comment", a.Email); err != nil {
+				return tkt, err
+			}
+		}
+	}
+	return tkt, nil
 }
 
 func viaName(a tenant.Actor) string {

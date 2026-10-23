@@ -20,6 +20,9 @@ import (
 // editable). Unknown keys are rejected only once the tenant has defined fields, so a
 // tenant that never configured any can still stash free-form metadata.
 func normalizeCustom(fields []repo.FieldDef, in map[string]any, onCreate bool) (map[string]any, error) {
+	if len(in) > MaxCustomFields {
+		return nil, fmt.Errorf("%w: at most %d custom fields", ErrInvalid, MaxCustomFields)
+	}
 	defined := make(map[string]repo.FieldDef, len(fields))
 	for _, f := range fields {
 		defined[f.Key] = f
@@ -37,6 +40,9 @@ func normalizeCustom(fields []repo.FieldDef, in map[string]any, onCreate bool) (
 				return nil, fmt.Errorf("%w: unknown custom field %q (defined: %s)",
 					ErrInvalid, key, strings.Join(fieldKeys(fields), ", "))
 			}
+			if customValueTooBig(v) {
+				return nil, fmt.Errorf("%w: custom field %s exceeds %d bytes", ErrInvalid, key, MaxCustomValueBytes)
+			}
 			out[key] = v
 			continue
 		}
@@ -49,6 +55,9 @@ func normalizeCustom(fields []repo.FieldDef, in map[string]any, onCreate bool) (
 		coerced, err := coerce(def, v)
 		if err != nil {
 			return nil, err
+		}
+		if customValueTooBig(coerced) {
+			return nil, fmt.Errorf("%w: custom field %s exceeds %d bytes", ErrInvalid, key, MaxCustomValueBytes)
 		}
 		out[key] = coerced
 	}
@@ -71,7 +80,22 @@ func normalizeCustom(fields []repo.FieldDef, in map[string]any, onCreate bool) (
 			return nil, fmt.Errorf("%w: %s (%s) is required", ErrInvalid, def.Label, def.Key)
 		}
 	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return nil, fmt.Errorf("%w: custom fields are not valid JSON", ErrInvalid)
+	}
+	if len(raw) > MaxCustomBytes {
+		return nil, fmt.Errorf("%w: custom fields exceed %d bytes", ErrInvalid, MaxCustomBytes)
+	}
 	return out, nil
+}
+
+func customValueTooBig(v any) bool {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return true
+	}
+	return len(b) > MaxCustomValueBytes
 }
 
 // mergeTicketCustom overlays patch onto the stored custom_fields document and

@@ -438,7 +438,9 @@ func (s *Service) LogTime(ctx context.Context, ticketRef string, in TimeLogInput
 		return r.AppendOutbox(ctx, repo.OutboxEvent{
 			TenantID: a.TenantID, AggregateType: "ticket", AggregateID: tkt.ID,
 			EventType: "ticket.time_logged",
-			Payload:   json.RawMessage(fmt.Sprintf(`{"number":%q,"minutes":%d,"billable":%t,"actor":%q}`, tkt.Number, in.Minutes, in.Billable, a.UserID)),
+			Payload: eventPayload(map[string]any{
+				"number": tkt.Number, "minutes": in.Minutes, "billable": in.Billable, "actor": a.UserID,
+			}),
 		})
 	})
 	return out, badText(err)

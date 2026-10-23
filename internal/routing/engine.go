@@ -149,3 +149,25 @@ func deref(s *string) string {
 	}
 	return *s
 }
+
+// AssigneeSet reports whether the ticket already has someone working it.
+func AssigneeSet(id *string) bool {
+	return id != nil && strings.TrimSpace(*id) != ""
+}
+
+// AssignStrategy decides whether a matched rule should pick an assignee.
+// An empty assign action does not assign. group_strategy adopts the group's
+// own strategy. keep and manual assign nobody.
+func AssignStrategy(assign, groupStrategy string) (string, bool) {
+	strategy := strings.ToLower(strings.TrimSpace(assign))
+	if strategy == "" || strategy == "keep" {
+		return "keep", false
+	}
+	if strategy == "group_strategy" {
+		strategy = strings.ToLower(strings.TrimSpace(groupStrategy))
+		if strategy == "" || strategy == "manual" || strategy == "keep" {
+			return "keep", false
+		}
+	}
+	return strategy, true
+}

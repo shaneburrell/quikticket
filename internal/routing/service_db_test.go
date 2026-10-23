@@ -341,7 +341,7 @@ func TestLeastLoadedAndLead(t *testing.T) {
 	}
 	if _, err := e.routing.UpsertRule(ctx, "bees", RuleInput{
 		Conditions: jsonRaw(`[{"field":"category","op":"eq","value":"database"}]`),
-		Actions:    Actions{Queue: "bees-q", Group: "Busy Bees"},
+		Actions:    Actions{Queue: "bees-q", Group: "Busy Bees", Assign: "group_strategy"},
 	}); err != nil {
 		t.Fatal(err)
 	}

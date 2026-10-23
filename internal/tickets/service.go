@@ -1,13 +1,13 @@
 package tickets
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"log/slog"
 	"path"
@@ -47,6 +47,20 @@ const MaxTitleLength = 300
 // MaxCommentBytes bounds a comment so one writer cannot bloat a ticket
 // beyond what any human would type; 64 KiB is generous and enforceable.
 const MaxCommentBytes = 64 << 10
+
+// MaxDescriptionBytes caps the opening description at the same size as a comment.
+const MaxDescriptionBytes = 64 << 10
+
+// MaxCategoryRunes caps category and subcategory labels.
+const MaxCategoryRunes = 80
+
+// MaxCustomFields, MaxCustomBytes, and MaxCustomValueBytes keep a custom-field
+// document from becoming an unbounded blob.
+const (
+	MaxCustomFields     = 40
+	MaxCustomBytes      = 32 << 10
+	MaxCustomValueBytes = 8 << 10
+)
 
 // Service implements the ticket module. REST and MCP both call these methods; every
 // exported method authorizes itself, so no transport can bypass a rule (AGENTS rule 2).
@@ -88,6 +102,9 @@ type SLAEvent struct {
 	Kind              string // "transition" or "comment"
 	Visibility        string // comment only: public | internal
 	AuthorIsRequester bool   // the person who acted is the ticket's requester
+	// FromCategory is the status category before a transition. Leaving a
+	// final category re-seeds completed SLA timers.
+	FromCategory string
 }
 
 // SLAHook is the SLA engine's seat at the ticket table: same no-cycle trick as
@@ -109,7 +126,14 @@ type RoutingHook interface {
 }
 
 // SetRouter installs the routing hook. Call before serving traffic.
-func (s *Service) SetRouter(h RoutingHook) { s.router = h }
+// Routing status actions need the ticket workflow; the hook binds itself
+// back when it implements BindTicketTransitions.
+func (s *Service) SetRouter(h RoutingHook) {
+	s.router = h
+	if b, ok := h.(interface{ BindTicketTransitions(any) }); ok {
+		b.BindTicketTransitions(s)
+	}
+}
 
 // New builds the ticket service.
 func New(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger) *Service {
@@ -281,6 +305,23 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (repo.Ticket, erro
 		if r := []rune(title); len(r) < 3 || len(r) > MaxTitleLength {
 			return fmt.Errorf("%w: title must be 3-%d characters", ErrInvalid, MaxTitleLength)
 		}
+		if len(in.Description) > MaxDescriptionBytes {
+			return fmt.Errorf("%w: description exceeds %d bytes", ErrInvalid, MaxDescriptionBytes)
+		}
+		if err := validateLabel("category", in.Category); err != nil {
+			return err
+		}
+		if err := validateLabel("subcategory", in.Subcategory); err != nil {
+			return err
+		}
+		if in.DueAt != nil {
+			if err := validateDueAt(s.clk.Now(), *in.DueAt); err != nil {
+				return err
+			}
+		}
+		if body := strings.TrimSpace(in.Comment); len(body) > MaxCommentBytes {
+			return fmt.Errorf("%w: comment body exceeds %d bytes", ErrInvalid, MaxCommentBytes)
+		}
 		typeName := strings.ToLower(strings.TrimSpace(in.Type))
 		if typeName == "" {
 			return fmt.Errorf("%w: type is required (see /api/v1/ticket-schema)", ErrInvalid)
@@ -297,13 +338,15 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (repo.Ticket, erro
 		if err != nil {
 			return err
 		}
+		defaultStatus := ""
+		for _, st := range statuses {
+			if st.IsDefault {
+				defaultStatus = st.Name
+			}
+		}
 		status := strings.ToLower(strings.TrimSpace(in.Status))
 		if status == "" {
-			for _, st := range statuses {
-				if st.IsDefault {
-					status = st.Name
-				}
-			}
+			status = defaultStatus
 			if status == "" && len(statuses) > 0 {
 				status = statuses[0].Name
 			}
@@ -321,6 +364,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (repo.Ticket, erro
 		// used only when the caller did not name a status.
 		if terminalStatusCategory(st.Category) {
 			return fmt.Errorf("%w: cannot create a ticket in a %s status", ErrInvalid, st.Category)
+		}
+		if err := requesterStatusAllowed(g, in.Status, defaultStatus, st.Category); err != nil {
+			return err
 		}
 
 		impact := orDefault(in.Impact, string(Medium))
@@ -437,7 +483,10 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (repo.Ticket, erro
 		if err := r.AppendOutbox(ctx, repo.OutboxEvent{
 			TenantID: a.TenantID, AggregateType: "ticket", AggregateID: tkt.ID,
 			EventType: "ticket.created",
-			Payload:   json.RawMessage(fmt.Sprintf(`{"number":%q,"type":%q,"status":%q,"priority":%q,"actor":%q,"assignee_id":%q}`, tkt.Number, typ.Name, status, priority, a.UserID, createdAssignee)),
+			Payload: eventPayload(map[string]any{
+				"number": tkt.Number, "type": typ.Name, "status": tkt.Status,
+				"priority": tkt.Priority, "actor": a.UserID, "assignee_id": createdAssignee,
+			}),
 		}); err != nil {
 			return err
 		}
@@ -622,7 +671,8 @@ func (s *Service) Update(ctx context.Context, idOrNumber string, in UpdateInput)
 	var out repo.Ticket
 	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
 		r := repo.NewTickets(q)
-		tkt, err := r.GetTicketForUpdate(ctx, a.TenantID, idOrNumber)
+		ownOnly, restricted := ticketViewers(a, g)
+		tkt, err := r.GetTicketForUpdate(ctx, a.TenantID, idOrNumber, ownOnly, restricted)
 		if errors.Is(err, repo.ErrTicketNotFound) {
 			return ErrNotFound
 		} else if err != nil {
@@ -645,6 +695,14 @@ func (s *Service) Update(ctx context.Context, idOrNumber string, in UpdateInput)
 			if col == "title" {
 				if r := []rune(v); len(r) < 3 || len(r) > MaxTitleLength {
 					return fmt.Errorf("%w: title must be 3-%d characters", ErrInvalid, MaxTitleLength)
+				}
+			}
+			if col == "description" && len(v) > MaxDescriptionBytes {
+				return fmt.Errorf("%w: description exceeds %d bytes", ErrInvalid, MaxDescriptionBytes)
+			}
+			if col == "category" || col == "subcategory" {
+				if err := validateLabel(col, v); err != nil {
+					return err
 				}
 			}
 			patch[col] = v
@@ -687,6 +745,9 @@ func (s *Service) Update(ctx context.Context, idOrNumber string, in UpdateInput)
 			}
 			changes["due_at"] = [2]string{prev, ""}
 		} else if in.DueAt != nil {
+			if err := validateDueAt(s.clk.Now(), *in.DueAt); err != nil {
+				return err
+			}
 			patch["due_at"] = *in.DueAt
 			changes["due_at"] = [2]string{"", in.DueAt.Format(time.RFC3339)}
 		}
@@ -784,7 +845,10 @@ func (s *Service) Update(ctx context.Context, idOrNumber string, in UpdateInput)
 		if err := r.AppendOutbox(ctx, repo.OutboxEvent{
 			TenantID: a.TenantID, AggregateType: "ticket", AggregateID: tkt.ID,
 			EventType: "ticket.updated",
-			Payload:   json.RawMessage(fmt.Sprintf(`{"number":%q,"fields":[%q],"actor":%q,"assignee_id":%q}`, tkt.Number, strings.Join(sortedKeys(changes), `","`), a.UserID, updAssignee)),
+			Payload: eventPayload(map[string]any{
+				"number": tkt.Number, "fields": sortedKeys(changes),
+				"actor": a.UserID, "assignee_id": updAssignee,
+			}),
 		}); err != nil {
 			return err
 		}
@@ -917,6 +981,33 @@ type TransitionInput struct {
 	ExpectedVersion *int
 }
 
+type transitionOpts struct {
+	system           bool
+	commentSatisfied bool
+}
+
+type transitionOptKey struct{}
+type automationDepthKey struct{}
+
+func automationDepth(ctx context.Context) int {
+	n, _ := ctx.Value(automationDepthKey{}).(int)
+	return n
+}
+
+func transitionOpt(ctx context.Context) transitionOpts {
+	opt, _ := ctx.Value(transitionOptKey{}).(transitionOpts)
+	return opt
+}
+
+// SystemTransition is the workflow path for routing automations. It skips the
+// caller's permission check and does not re-enter routing, so a status action
+// cannot recurse. SLA, activity, and resolved/closed stamps still run.
+func (s *Service) SystemTransition(ctx context.Context, idOrNumber string, in TransitionInput) (repo.Ticket, TransitionView, error) {
+	ctx = context.WithValue(ctx, transitionOptKey{}, transitionOpts{system: true})
+	ctx = context.WithValue(ctx, automationDepthKey{}, automationDepth(ctx)+1)
+	return s.Transition(ctx, idOrNumber, in)
+}
+
 // Transition moves a ticket along its workflow. Fields supplied with the move are
 // applied first, which is how a "resolve" form that also captures a resolution code
 // works in one round trip.
@@ -929,12 +1020,22 @@ func (s *Service) Transition(ctx context.Context, idOrNumber string, in Transiti
 	if to == "" {
 		return repo.Ticket{}, TransitionView{}, fmt.Errorf("%w: 'to' is required", ErrInvalid)
 	}
+	comment := strings.TrimSpace(in.Comment)
+	if len(comment) > MaxCommentBytes {
+		return repo.Ticket{}, TransitionView{}, fmt.Errorf("%w: comment body exceeds %d bytes", ErrInvalid, MaxCommentBytes)
+	}
+	visIn := strings.TrimSpace(in.Visibility)
+	if visIn != "" && visIn != "public" && visIn != "internal" {
+		return repo.Ticket{}, TransitionView{}, fmt.Errorf("%w: visibility must be public or internal", ErrInvalid)
+	}
+	opt := transitionOpt(ctx)
 	var out repo.Ticket
 	var view TransitionView
 
 	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
 		r := repo.NewTickets(q)
-		tkt, err := r.GetTicketForUpdate(ctx, a.TenantID, idOrNumber)
+		ownOnly, restricted := ticketViewers(a, g)
+		tkt, err := r.GetTicketForUpdate(ctx, a.TenantID, idOrNumber, ownOnly, restricted)
 		if errors.Is(err, repo.ErrTicketNotFound) {
 			return ErrNotFound
 		} else if err != nil {
@@ -970,7 +1071,7 @@ func (s *Service) Transition(ctx context.Context, idOrNumber string, in Transiti
 			perm = authz.TicketsTransition
 		}
 		view = TransitionView{To: to, Label: edge.Label, Permission: perm, CommentRequired: edge.CommentRequired}
-		if !g.Allows(perm) {
+		if !opt.system && !g.Allows(perm) {
 			return fmt.Errorf("%w: %s requires %s", authz.ErrDenied{}, view.Label, perm)
 		}
 
@@ -1035,7 +1136,7 @@ func (s *Service) Transition(ctx context.Context, idOrNumber string, in Transiti
 		if why, ok := CheckConditions(UnmarshalConditions(edge.Conditions), snap); !ok {
 			return fmt.Errorf("%w: %s: %s", ErrTransition, edge.Label, why)
 		}
-		if edge.CommentRequired && strings.TrimSpace(in.Comment) == "" {
+		if edge.CommentRequired && !opt.commentSatisfied && comment == "" {
 			return fmt.Errorf("%w: %s requires a comment explaining the move", ErrTransition, edge.Label)
 		}
 
@@ -1072,8 +1173,17 @@ func (s *Service) Transition(ctx context.Context, idOrNumber string, in Transiti
 		if err != nil {
 			return err
 		}
+		authorIsRequester := from.RequesterID != nil && *from.RequesterID == a.UserID
+		if !authorIsRequester && from.FirstResponseAt == nil {
+			now := s.clk.Now()
+			stamped, err := r.UpdateTicket(ctx, a.TenantID, tkt.ID, map[string]any{"first_response_at": now})
+			if err != nil {
+				return err
+			}
+			updated = stamped
+		}
 
-		if body := strings.TrimSpace(in.Comment); body != "" {
+		if body := comment; body != "" {
 			vis := orDefault(in.Visibility, "public")
 			kind := "comment"
 			if vis == "internal" {
@@ -1088,23 +1198,29 @@ func (s *Service) Transition(ctx context.Context, idOrNumber string, in Transiti
 		}
 		if err := r.AddActivity(ctx, a.TenantID, tkt.ID, a.UserID, a.Email, via(ctx),
 			"transitioned", "status", from.Status, to,
-			json.RawMessage(fmt.Sprintf(`{"label":%q}`, edge.Label))); err != nil {
+			eventPayload(map[string]any{"label": edge.Label})); err != nil {
 			return err
 		}
 		if err := r.AppendOutbox(ctx, repo.OutboxEvent{
 			TenantID: a.TenantID, AggregateType: "ticket", AggregateID: tkt.ID,
 			EventType: "ticket.transitioned",
-			Payload:   json.RawMessage(fmt.Sprintf(`{"number":%q,"from":%q,"to":%q,"label":%q,"actor":%q}`, tkt.Number, from.Status, to, edge.Label, a.UserID)),
+			Payload: eventPayload(map[string]any{
+				"number": tkt.Number, "from": from.Status, "to": to,
+				"label": edge.Label, "actor": a.UserID,
+			}),
 		}); err != nil {
 			return err
 		}
 		if s.sla != nil {
-			ev := SLAEvent{Kind: "transition", AuthorIsRequester: tkt.RequesterID != nil && *tkt.RequesterID == a.UserID}
+			ev := SLAEvent{
+				Kind: "transition", AuthorIsRequester: authorIsRequester,
+				FromCategory: from.StatusCategory,
+			}
 			if err := s.sla.OnTicketEvent(ctx, updated, ev); err != nil {
 				return err
 			}
 		}
-		if s.router != nil {
+		if s.router != nil && automationDepth(ctx) == 0 {
 			automated, err := s.router.ApplyOnUpdate(ctx, updated, "status_changed")
 			if err != nil {
 				return err
@@ -1181,7 +1297,7 @@ func (s *Service) AddComment(ctx context.Context, idOrNumber, body, visibility, 
 		} else if err != nil {
 			return err
 		}
-		tkt, err := r.GetTicketForUpdate(ctx, a.TenantID, idOrNumber)
+		tkt, err := r.GetTicketForUpdate(ctx, a.TenantID, idOrNumber, ownOnly, restricted)
 		if errors.Is(err, repo.ErrTicketNotFound) {
 			return ErrNotFound
 		} else if err != nil {
@@ -1198,7 +1314,7 @@ func (s *Service) AddComment(ctx context.Context, idOrNumber, body, visibility, 
 			return fmt.Errorf("%w: ticket is at version %d, expected %d", ErrCollisionDetected, tkt.Version, *opt.ExpectedVersion)
 		}
 		if strings.TrimSpace(opt.LastCommentID) != "" {
-			latestID, err := r.LatestCommentID(ctx, tkt.ID, g.Allows(authz.TicketsAssign))
+			latestID, err := r.LatestCommentID(ctx, a.TenantID, tkt.ID, g.Allows(authz.TicketsAssign))
 			if err != nil {
 				return err
 			}
@@ -1213,55 +1329,36 @@ func (s *Service) AddComment(ctx context.Context, idOrNumber, body, visibility, 
 		if err != nil {
 			return err
 		}
-		// Only a staff reply satisfies first response; requester/watcher replies do not.
-		if vis == "public" && g.Allows(authz.TicketsAssign) && tkt.FirstResponseAt == nil {
+		authorIsRequester := tkt.RequesterID != nil && *tkt.RequesterID == a.UserID
+		// Staff public replies and staff transitions share the SLA first-response
+		// definition: anyone who is not the requester.
+		if vis == "public" && !authorIsRequester && tkt.FirstResponseAt == nil {
 			now := s.clk.Now()
 			if _, err := r.UpdateTicket(ctx, a.TenantID, tkt.ID, map[string]any{"first_response_at": now}); err != nil {
 				return err
 			}
 		}
-		isRequesterReply := vis == "public" && ((tkt.RequesterID != nil && *tkt.RequesterID == a.UserID) || !g.Allows(authz.TicketsAssign))
-		// When a customer replies to a pending (waiting on customer) or resolved
-		// ticket, automatically transition back to in_progress so the ticket
-		// re-enters the active agent queue and paused SLA timers resume.
+		isRequesterReply := vis == "public" && (authorIsRequester || !g.Allows(authz.TicketsAssign))
+		// A customer reply on a pending or resolved ticket follows the workflow
+		// back to an open status so SLA and routing see a real transition.
 		if isRequesterReply && (tkt.StatusCategory == "pending" || tkt.StatusCategory == "resolved") && tkt.Status != "awaiting_approval" {
 			statuses, err := r.Statuses(ctx, a.TenantID, tkt.TicketTypeID)
 			if err != nil {
 				return err
 			}
-			targetStatus := ""
-			for _, st := range statuses {
-				if st.Name == "in_progress" {
-					targetStatus = st.Name
-					break
-				}
-				if st.Category == "open" && !st.IsDefault && targetStatus == "" {
-					targetStatus = st.Name
-				}
+			edges, err := r.Transitions(ctx, a.TenantID, tkt.TicketTypeID)
+			if err != nil {
+				return err
 			}
-			if targetStatus != "" && targetStatus != tkt.Status {
-				prevStatus := tkt.Status
-				cols := map[string]any{"status": targetStatus}
-				if tkt.StatusCategory == "resolved" {
-					cols["resolved_at"] = nil
-					cols["resolved_by"] = nil
+			if target := pickReopenStatus(edges, tkt.Status, statuses); target != "" {
+				reopenCtx := context.WithValue(ctx, transitionOptKey{}, transitionOpts{system: true, commentSatisfied: true})
+				moved, _, terr := s.Transition(reopenCtx, tkt.ID, TransitionInput{To: target})
+				if terr != nil && !errors.Is(terr, ErrTransition) && !errors.Is(terr, ErrClosed) {
+					return terr
 				}
-				updated, err := r.UpdateTicket(ctx, a.TenantID, tkt.ID, cols)
-				if err != nil {
-					return err
+				if terr == nil {
+					tkt = moved
 				}
-				if err := r.AddActivity(ctx, a.TenantID, tkt.ID, a.UserID, a.Email, via(ctx),
-					"reopened_by_reply", "status", prevStatus, targetStatus, nil); err != nil {
-					return err
-				}
-				if err := r.AppendOutbox(ctx, repo.OutboxEvent{
-					TenantID: a.TenantID, AggregateType: "ticket", AggregateID: tkt.ID,
-					EventType: "ticket.transitioned",
-					Payload:   json.RawMessage(fmt.Sprintf(`{"number":%q,"from":%q,"to":%q,"actor":%q,"reason":"requester_reply"}`, tkt.Number, prevStatus, targetStatus, a.UserID)),
-				}); err != nil {
-					return err
-				}
-				tkt = updated
 			}
 		}
 		if err := r.AddActivity(ctx, a.TenantID, tkt.ID, a.UserID, a.Email, via(ctx),
@@ -1271,12 +1368,14 @@ func (s *Service) AddComment(ctx context.Context, idOrNumber, body, visibility, 
 		if err := r.AppendOutbox(ctx, repo.OutboxEvent{
 			TenantID: a.TenantID, AggregateType: "ticket", AggregateID: tkt.ID,
 			EventType: "ticket.commented",
-			Payload:   json.RawMessage(fmt.Sprintf(`{"number":%q,"visibility":%q,"kind":%q,"actor":%q}`, tkt.Number, vis, k, a.UserID)),
+			Payload: eventPayload(map[string]any{
+				"number": tkt.Number, "visibility": vis, "kind": k, "actor": a.UserID,
+			}),
 		}); err != nil {
 			return err
 		}
 		if s.sla != nil && vis == "public" {
-			ev := SLAEvent{Kind: "comment", Visibility: vis, AuthorIsRequester: isRequesterReply}
+			ev := SLAEvent{Kind: "comment", Visibility: vis, AuthorIsRequester: authorIsRequester}
 			if err := s.sla.OnTicketEvent(ctx, tkt, ev); err != nil {
 				return err
 			}
@@ -1307,8 +1406,12 @@ func (s *Service) CommentsFor(ctx context.Context, tkt repo.Ticket) ([]repo.Comm
 	if err := authz.Require(ctx, authz.TicketsRead); err != nil {
 		return nil, err
 	}
+	a, ok := tenant.FromContext(ctx)
+	if !ok {
+		return nil, fmt.Errorf("tickets: no actor on context: %w", authz.ErrDenied{})
+	}
 	g, _ := authz.GrantFrom(ctx)
-	return s.repo(ctx).ListComments(ctx, tkt.ID, g.Allows(authz.TicketsAssign), 200)
+	return s.repo(ctx).ListComments(ctx, a.TenantID, tkt.ID, g.Allows(authz.TicketsAssign), 200)
 }
 
 // Timeline returns the immutable activity log. Internal comment bodies are
@@ -1319,7 +1422,11 @@ func (s *Service) Timeline(ctx context.Context, idOrNumber string) ([]repo.Activ
 	if err != nil {
 		return nil, err
 	}
-	acts, err := s.repo(ctx).ListActivities(ctx, tkt.ID, 500)
+	a, ok := tenant.FromContext(ctx)
+	if !ok {
+		return nil, fmt.Errorf("tickets: no actor on context: %w", authz.ErrDenied{})
+	}
+	acts, err := s.repo(ctx).ListActivities(ctx, a.TenantID, tkt.ID, 500)
 	if err != nil {
 		return nil, err
 	}
@@ -1354,6 +1461,70 @@ func terminalStatusCategory(category string) bool {
 	default:
 		return false
 	}
+}
+
+func eventPayload(v any) json.RawMessage {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return b
+}
+
+func validateLabel(name, value string) error {
+	if len([]rune(strings.TrimSpace(value))) > MaxCategoryRunes {
+		return fmt.Errorf("%w: %s exceeds %d characters", ErrInvalid, name, MaxCategoryRunes)
+	}
+	return nil
+}
+
+func validateDueAt(now, due time.Time) error {
+	if due.IsZero() {
+		return fmt.Errorf("%w: due_at is not a valid time", ErrInvalid)
+	}
+	earliest := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	if due.Before(earliest) || due.After(now.AddDate(10, 0, 0)) {
+		return fmt.Errorf("%w: due_at is out of range", ErrInvalid)
+	}
+	return nil
+}
+
+// requesterStatusAllowed lets catalog orders use a pending status while
+// refusing an arbitrary open status from someone who cannot update tickets.
+func requesterStatusAllowed(g authz.Grant, requested, defaultName, category string) error {
+	if g.Allows(authz.TicketsUpdate) || g.Allows(authz.TicketsTransition) {
+		return nil
+	}
+	requested = strings.ToLower(strings.TrimSpace(requested))
+	if requested == "" || requested == strings.ToLower(strings.TrimSpace(defaultName)) {
+		return nil
+	}
+	if category == "pending" {
+		return nil
+	}
+	return fmt.Errorf("%w: requesters cannot choose the initial status", ErrInvalid)
+}
+
+func pickReopenStatus(edges []repo.Transition, from string, statuses []repo.Status) string {
+	open := map[string]bool{}
+	for _, st := range statuses {
+		if st.Category == "open" {
+			open[st.Name] = true
+		}
+	}
+	var first string
+	for _, e := range edges {
+		if e.FromStatus != from || !open[e.ToStatus] {
+			continue
+		}
+		if e.ToStatus == "in_progress" {
+			return e.ToStatus
+		}
+		if first == "" {
+			first = e.ToStatus
+		}
+	}
+	return first
 }
 
 // LinkKinds are the relationship names clients may use.
@@ -1403,7 +1574,9 @@ func (s *Service) AddLink(ctx context.Context, fromID, toID, kind string) error 
 		return r.AppendOutbox(ctx, repo.OutboxEvent{
 			TenantID: a.TenantID, AggregateType: "ticket", AggregateID: src.ID,
 			EventType: "ticket.linked",
-			Payload:   json.RawMessage(fmt.Sprintf(`{"number":%q,"kind":%q,"target":%q}`, src.Number, kind, dst.Number)),
+			Payload: eventPayload(map[string]any{
+				"number": src.Number, "kind": kind, "target": dst.Number,
+			}),
 		})
 	})
 }
@@ -1417,13 +1590,23 @@ func (s *Service) RemoveLink(ctx context.Context, linkID string) error {
 	if err := authz.Require(ctx, authz.TicketsUpdate); err != nil {
 		return err
 	}
-	if err := s.repo(ctx).RemoveLink(ctx, a.TenantID, linkID); err != nil {
+	return db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		r := repo.NewTickets(q)
+		sourceID, targetID, kind, err := r.RemoveLink(ctx, a.TenantID, linkID)
 		if errors.Is(err, repo.ErrTicketNotFound) {
 			return ErrNotFound
 		}
-		return err
-	}
-	return nil
+		if err != nil {
+			return err
+		}
+		return r.AppendOutbox(ctx, repo.OutboxEvent{
+			TenantID: a.TenantID, AggregateType: "ticket", AggregateID: sourceID,
+			EventType: "ticket.unlinked",
+			Payload: eventPayload(map[string]any{
+				"source_id": sourceID, "target_id": targetID, "kind": kind, "actor": a.UserID,
+			}),
+		})
+	})
 }
 
 // Links lists relationships from this ticket's point of view.
@@ -1462,7 +1645,19 @@ func (s *Service) Watch(ctx context.Context, idOrNumber string) error {
 	if err != nil {
 		return err
 	}
-	return s.repo(ctx).WatchTicket(ctx, a.TenantID, tkt.ID, a.UserID)
+	return db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		r := repo.NewTickets(q)
+		if err := r.WatchTicket(ctx, a.TenantID, tkt.ID, a.UserID); err != nil {
+			return err
+		}
+		return r.AppendOutbox(ctx, repo.OutboxEvent{
+			TenantID: a.TenantID, AggregateType: "ticket", AggregateID: tkt.ID,
+			EventType: "ticket.watched",
+			Payload: eventPayload(map[string]any{
+				"number": tkt.Number, "actor": a.UserID, "user_id": a.UserID,
+			}),
+		})
+	})
 }
 
 // Unwatch stops following a ticket.
@@ -1478,7 +1673,19 @@ func (s *Service) Unwatch(ctx context.Context, idOrNumber string) error {
 	if err != nil {
 		return err
 	}
-	return s.repo(ctx).UnwatchTicket(ctx, a.TenantID, tkt.ID, a.UserID)
+	return db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		r := repo.NewTickets(q)
+		if err := r.UnwatchTicket(ctx, a.TenantID, tkt.ID, a.UserID); err != nil {
+			return err
+		}
+		return r.AppendOutbox(ctx, repo.OutboxEvent{
+			TenantID: a.TenantID, AggregateType: "ticket", AggregateID: tkt.ID,
+			EventType: "ticket.unwatched",
+			Payload: eventPayload(map[string]any{
+				"number": tkt.Number, "actor": a.UserID, "user_id": a.UserID,
+			}),
+		})
+	})
 }
 
 // Participants lists who follows a ticket.
@@ -1487,13 +1694,20 @@ func (s *Service) Participants(ctx context.Context, idOrNumber string) ([]repo.P
 	if err != nil {
 		return nil, err
 	}
-	return s.repo(ctx).ListParticipants(ctx, tkt.ID)
+	a, ok := tenant.FromContext(ctx)
+	if !ok {
+		return nil, fmt.Errorf("tickets: no actor on context: %w", authz.ErrDenied{})
+	}
+	if err := authz.Require(ctx, authz.TicketsRead); err != nil {
+		return nil, err
+	}
+	return s.repo(ctx).ListParticipants(ctx, a.TenantID, tkt.ID)
 }
 
 // Delete removes a ticket outright. Kept separate from closing: closing is a workflow
 // move, deleting is an admin cleanup of junk.
 func (s *Service) Delete(ctx context.Context, idOrNumber string) (repo.Ticket, error) {
-	a, _, err := actorFrom(ctx)
+	a, g, err := actorFrom(ctx)
 	if err != nil {
 		return repo.Ticket{}, err
 	}
@@ -1503,7 +1717,8 @@ func (s *Service) Delete(ctx context.Context, idOrNumber string) (repo.Ticket, e
 	var out repo.Ticket
 	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
 		r := repo.NewTickets(q)
-		tkt, err := r.GetTicketForUpdate(ctx, a.TenantID, idOrNumber)
+		ownOnly, restricted := ticketViewers(a, g)
+		tkt, err := r.GetTicketForUpdate(ctx, a.TenantID, idOrNumber, ownOnly, restricted)
 		if errors.Is(err, repo.ErrTicketNotFound) {
 			return ErrNotFound
 		} else if err != nil {
@@ -1512,7 +1727,7 @@ func (s *Service) Delete(ctx context.Context, idOrNumber string) (repo.Ticket, e
 		if err := r.AppendOutbox(ctx, repo.OutboxEvent{
 			TenantID: a.TenantID, AggregateType: "ticket", AggregateID: tkt.ID,
 			EventType: "ticket.deleted",
-			Payload:   json.RawMessage(fmt.Sprintf(`{"number":%q,"title":%q}`, tkt.Number, tkt.Title)),
+			Payload:   eventPayload(map[string]any{"number": tkt.Number, "title": tkt.Title}),
 		}); err != nil {
 			return err
 		}
@@ -1578,10 +1793,16 @@ func (s *Service) Merge(ctx context.Context, sourceRef, targetRef, reason string
 		if firstID > secondID {
 			firstID, secondID = secondID, firstID
 		}
-		if _, err := r.GetTicketForUpdate(ctx, a.TenantID, firstID); err != nil {
+		if _, err := r.GetTicketForUpdate(ctx, a.TenantID, firstID, ownOnly, restricted); err != nil {
+			if errors.Is(err, repo.ErrTicketNotFound) {
+				return ErrNotFound
+			}
 			return err
 		}
-		if _, err := r.GetTicketForUpdate(ctx, a.TenantID, secondID); err != nil {
+		if _, err := r.GetTicketForUpdate(ctx, a.TenantID, secondID, ownOnly, restricted); err != nil {
+			if errors.Is(err, repo.ErrTicketNotFound) {
+				return ErrNotFound
+			}
 			return err
 		}
 		src, err := r.GetTicketVisible(ctx, a.TenantID, srcPeek.ID, ownOnly, restricted)
@@ -1617,7 +1838,7 @@ func (s *Service) Merge(ctx context.Context, sourceRef, targetRef, reason string
 		}
 
 		note := strings.TrimSpace(reason)
-		srcNote := fmt.Sprintf("Merged into %s (%s).", tgt.Number, tgt.Title)
+		srcNote := fmt.Sprintf("Merged into %s.", tgt.Number)
 		tgtNote := fmt.Sprintf("Merged duplicate %s (%s) into this ticket.", src.Number, src.Title)
 		if note != "" {
 			srcNote += " Reason: " + note
@@ -1643,7 +1864,13 @@ func (s *Service) Merge(ctx context.Context, sourceRef, targetRef, reason string
 		if err := r.AppendOutbox(ctx, repo.OutboxEvent{
 			TenantID: a.TenantID, AggregateType: "ticket", AggregateID: tgt.ID,
 			EventType: "ticket.merged",
-			Payload:   json.RawMessage(fmt.Sprintf(`{"source_id":%q,"source_number":%q,"target_id":%q,"number":%q,"actor":%q}`, src.ID, src.Number, tgt.ID, tgt.Number, a.UserID)),
+			Payload: eventPayload(map[string]any{
+				"source_id": src.ID, "source_number": src.Number, "source_title": src.Title,
+				"target_id": tgt.ID, "target_number": tgt.Number, "target_title": tgt.Title,
+				"number": tgt.Number, "title": tgt.Title, "actor": a.UserID,
+				"requester_id": deref(src.RequesterID), "assignee_id": deref(src.AssigneeID),
+				"target_requester_id": deref(tgt.RequesterID), "target_assignee_id": deref(tgt.AssigneeID),
+			}),
 		}); err != nil {
 			return err
 		}
@@ -1693,6 +1920,9 @@ func (s *Service) ReportPresence(ctx context.Context, idOrNumber, state string) 
 		UpdatedAt: now,
 	}
 	out := collectActivePresenceLocked(room, now)
+	if len(room) == 0 {
+		delete(s.presence, key)
+	}
 	s.presenceMu.Unlock()
 	return out, nil
 }
@@ -1716,6 +1946,9 @@ func (s *Service) ListPresence(ctx context.Context, idOrNumber string) ([]Presen
 	s.presenceMu.Lock()
 	room := s.presence[key]
 	out := collectActivePresenceLocked(room, now)
+	if len(room) == 0 {
+		delete(s.presence, key)
+	}
 	s.presenceMu.Unlock()
 	return out, nil
 }
@@ -1891,38 +2124,40 @@ func (s *Service) PutAttachment(ctx context.Context, idOrNumber, fileName, conte
 		safe = "attachment"
 	}
 
-	// Hash while streaming so we can store content-addressed keys and dedupe repeats.
-	tmp := &limitedWriter{max: MaxAttachmentBytes}
-	if _, err := io.Copy(tmp, io.LimitReader(body, MaxAttachmentBytes+1)); err != nil {
-		if errors.Is(err, io.ErrShortWrite) {
-			return repo.Attachment{}, fmt.Errorf("%w: attachment exceeds %d bytes", ErrInvalid, MaxAttachmentBytes)
-		}
+	// Cap the read before buffering so a huge body never lands in memory.
+	buf, err := io.ReadAll(io.LimitReader(body, MaxAttachmentBytes+1))
+	if err != nil {
 		return repo.Attachment{}, err
 	}
-	if tmp.overflow {
+	if int64(len(buf)) > MaxAttachmentBytes {
 		return repo.Attachment{}, fmt.Errorf("%w: attachment exceeds %d bytes", ErrInvalid, MaxAttachmentBytes)
 	}
-	sum := hex.EncodeToString(tmp.h.Sum(nil))
+	digest := sha256.Sum256(buf)
+	sum := hex.EncodeToString(digest[:])
 	key := fmt.Sprintf("%s/%s/%s-%s", a.TenantID, tkt.ID, sum[:16], safe)
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
 
-	n, err := s.store.Put(ctx, key, strings.NewReader(string(tmp.buf)))
+	n, err := s.store.Put(ctx, key, bytes.NewReader(buf))
 	if err != nil {
 		return repo.Attachment{}, err
 	}
-	att, err := s.repo(ctx).InsertAttachment(ctx, repo.Attachment{
-		FileName: safe, ContentType: contentType, SizeBytes: n, SHA256: sum, StorageKey: key,
-	}, a.TenantID, tkt.ID, a.UserID)
-	if err != nil {
-		return repo.Attachment{}, err
-	}
-	if err := db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+	var att repo.Attachment
+	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
 		r := repo.NewTickets(q)
+		row, err := r.InsertAttachment(ctx, repo.Attachment{
+			FileName: safe, ContentType: contentType, SizeBytes: n, SHA256: sum, StorageKey: key,
+		}, a.TenantID, tkt.ID, a.UserID)
+		if err != nil {
+			return err
+		}
+		att = row
 		return r.AddActivity(ctx, a.TenantID, tkt.ID, a.UserID, a.Email, via(ctx),
-			"attachment", "", "", safe, json.RawMessage(fmt.Sprintf(`{"bytes":%d}`, n)))
-	}); err != nil {
+			"attachment", "", "", safe, eventPayload(map[string]any{"bytes": n}))
+	})
+	if err != nil {
+		_ = s.store.Delete(ctx, key)
 		return repo.Attachment{}, err
 	}
 	return att, nil
@@ -1970,30 +2205,11 @@ func (s *Service) AttachmentsFor(ctx context.Context, tkt repo.Ticket) ([]repo.A
 	if err := authz.Require(ctx, authz.TicketsRead); err != nil {
 		return nil, err
 	}
-	return s.repo(ctx).ListAttachments(ctx, tkt.ID)
-}
-
-// limitedWriter hashes a stream while refusing to grow past max.
-type limitedWriter struct {
-	h        hash.Hash
-	buf      []byte
-	max      int64
-	written  int64
-	overflow bool
-}
-
-func (w *limitedWriter) Write(p []byte) (int, error) {
-	if w.h == nil {
-		w.h = sha256.New()
+	a, ok := tenant.FromContext(ctx)
+	if !ok {
+		return nil, fmt.Errorf("tickets: no actor on context: %w", authz.ErrDenied{})
 	}
-	w.written += int64(len(p))
-	if w.written > w.max {
-		w.overflow = true
-		return 0, io.ErrShortWrite
-	}
-	w.h.Write(p)
-	w.buf = append(w.buf, p...)
-	return len(p), nil
+	return s.repo(ctx).ListAttachments(ctx, a.TenantID, tkt.ID)
 }
 
 // ---------------------------------------------------------------------------
@@ -2012,7 +2228,7 @@ func (s *Service) Withdraw(ctx context.Context, idOrNumber, comment string) (rep
 	if err := authz.Require(ctx, authz.TicketsCreate); err != nil {
 		return repo.Ticket{}, err
 	}
-	a, _, err := actorFrom(ctx)
+	a, g, err := actorFrom(ctx)
 	if err != nil {
 		return repo.Ticket{}, err
 	}
@@ -2023,7 +2239,8 @@ func (s *Service) Withdraw(ctx context.Context, idOrNumber, comment string) (rep
 	var out repo.Ticket
 	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
 		r := repo.NewTickets(q)
-		tkt, err := r.GetTicketForUpdate(ctx, a.TenantID, idOrNumber)
+		ownOnly, restricted := ticketViewers(a, g)
+		tkt, err := r.GetTicketForUpdate(ctx, a.TenantID, idOrNumber, ownOnly, restricted)
 		if errors.Is(err, repo.ErrTicketNotFound) {
 			return ErrNotFound
 		} else if err != nil {
@@ -2046,7 +2263,9 @@ func (s *Service) Withdraw(ctx context.Context, idOrNumber, comment string) (rep
 			return err
 		}
 		if s.sla != nil {
-			if err := s.sla.OnTicketEvent(ctx, updated, SLAEvent{Kind: "transition", AuthorIsRequester: true}); err != nil {
+			if err := s.sla.OnTicketEvent(ctx, updated, SLAEvent{
+				Kind: "transition", AuthorIsRequester: true, FromCategory: tkt.StatusCategory,
+			}); err != nil {
 				return err
 			}
 		}
@@ -2070,8 +2289,10 @@ func (s *Service) Withdraw(ctx context.Context, idOrNumber, comment string) (rep
 		if err := r.AppendOutbox(ctx, repo.OutboxEvent{
 			TenantID: a.TenantID, AggregateType: "ticket", AggregateID: tkt.ID,
 			EventType: "ticket.transitioned",
-			Payload: json.RawMessage(fmt.Sprintf(`{"number":%q,"from":%q,"to":"closed","label":"Withdrawn by requester","actor":%q}`,
-				tkt.Number, tkt.Status, a.UserID)),
+			Payload: eventPayload(map[string]any{
+				"number": tkt.Number, "from": tkt.Status, "to": "closed",
+				"label": "Withdrawn by requester", "actor": a.UserID,
+			}),
 		}); err != nil {
 			return err
 		}

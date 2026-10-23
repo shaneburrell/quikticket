@@ -106,36 +106,50 @@ func (s *Service) UpsertCalendar(ctx context.Context, name string, in CalendarIn
 		tz = "UTC"
 	}
 	// Parse what we were handed before writing anything — bad hours must not land.
-	if _, err := ParseCalendar(name, tz, in.Hours, toExcs(in.Exceptions)); err != nil {
+	excs, err := toExcs(in.Exceptions)
+	if err != nil {
+		return "", fmt.Errorf("sla: %w: %w", ErrInvalid, err)
+	}
+	if _, err := ParseCalendar(name, tz, in.Hours, excs); err != nil {
 		return "", fmt.Errorf("sla: %w: %w", ErrInvalid, err)
 	}
 	active := true
 	if in.IsActive != nil {
 		active = *in.IsActive
 	}
-	id, err := s.repo(ctx).UpsertCalendar(ctx, a.TenantID, name, in.Description, tz, in.Hours, in.Exceptions, active)
+	var id string
+	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		var uerr error
+		id, uerr = repo.NewSLA(q).UpsertCalendar(ctx, a.TenantID, name, in.Description, tz, in.Hours, in.Exceptions, active)
+		if uerr != nil {
+			return uerr
+		}
+		return s.auditLog(ctx, "sla.calendar.upsert", "sla_calendar", name, "calendar defined or updated", map[string]any{"id": id, "timezone": tz})
+	})
 	if err != nil {
 		return "", err
 	}
 	s.invalidate(name)
-	if err := s.auditLog(ctx, "sla.calendar.upsert", "sla_calendar", name, "calendar defined or updated", map[string]any{"id": id, "timezone": tz}); err != nil {
-		return "", err
-	}
 	return id, nil
 }
 
-func toExcs(days []repo.CalendarDay) []Exception {
+func toExcs(days []repo.CalendarDay) ([]Exception, error) {
 	out := make([]Exception, 0, len(days))
 	for _, d := range days {
 		var hours *DayHours
 		if len(d.Hours) > 0 {
-			if parsed, err := parseDayHours(d.Hours); err == nil {
-				hours = &parsed
+			parsed, err := parseDayHours(d.Hours)
+			if err != nil {
+				return nil, fmt.Errorf("exception %s: %w", d.Day, err)
 			}
+			hours = &parsed
+		}
+		if strings.EqualFold(d.Kind, "work") && (hours == nil || !dayHoursOpen(*hours)) {
+			return nil, fmt.Errorf("exception %s: work hours are required", d.Day)
 		}
 		out = append(out, Exception{Day: d.Day, Name: d.Name, Kind: d.Kind, Hours: hours})
 	}
-	return out
+	return out, nil
 }
 
 func (s *Service) DeleteCalendar(ctx context.Context, id string) error {
@@ -146,16 +160,16 @@ func (s *Service) DeleteCalendar(ctx context.Context, id string) error {
 	if err := authz.Require(ctx, authz.SLAConfig); err != nil {
 		return err
 	}
-	if err := s.repo(ctx).DeleteCalendar(ctx, a.TenantID, id); err != nil {
-		if errors.Is(err, repo.ErrSLACalendarNotFound) {
-			return fmt.Errorf("sla: calendar not found: %w", ErrNotFound)
+	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		if err := repo.NewSLA(q).DeleteCalendar(ctx, a.TenantID, id); err != nil {
+			if errors.Is(err, repo.ErrSLACalendarNotFound) {
+				return fmt.Errorf("sla: calendar not found: %w", ErrNotFound)
+			}
+			return err
 		}
-		return err
-	}
-	if err := s.auditLog(ctx, "sla.calendar.delete", "sla_calendar", id, "calendar removed", nil); err != nil {
-		return err
-	}
-	return nil
+		return s.auditLog(ctx, "sla.calendar.delete", "sla_calendar", id, "calendar removed", nil)
+	})
+	return err
 }
 
 // --- policies ------------------------------------------------------------------
@@ -253,14 +267,19 @@ func (s *Service) UpsertPolicy(ctx context.Context, name string, in PolicyInput)
 		WarnPercent: warn, PauseStatuses: in.PauseStatuses,
 		EscalateGroup: in.EscalateGroup, EscalatePriority: in.EscalatePriority,
 	}
-	id, err := s.repo(ctx).UpsertPolicy(ctx, a.TenantID, row, calID)
+	var id string
+	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		var uerr error
+		id, uerr = repo.NewSLA(q).UpsertPolicy(ctx, a.TenantID, row, calID)
+		if uerr != nil {
+			return uerr
+		}
+		return s.auditLog(ctx, "sla.policy.upsert", "sla_policy", name, "policy defined or updated", map[string]any{"id": id})
+	})
 	if err != nil {
 		return "", err
 	}
 	s.refreshAll()
-	if err := s.auditLog(ctx, "sla.policy.upsert", "sla_policy", name, "policy defined or updated", map[string]any{"id": id}); err != nil {
-		return "", err
-	}
 	return id, nil
 }
 
@@ -294,16 +313,19 @@ func (s *Service) DeletePolicy(ctx context.Context, id string) error {
 	if err := authz.Require(ctx, authz.SLAConfig); err != nil {
 		return err
 	}
-	if err := s.repo(ctx).DeletePolicy(ctx, a.TenantID, id); err != nil {
-		if errors.Is(err, repo.ErrSLAPolicyNotFound) {
-			return fmt.Errorf("sla: policy not found: %w", ErrNotFound)
+	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		if err := repo.NewSLA(q).DeletePolicy(ctx, a.TenantID, id); err != nil {
+			if errors.Is(err, repo.ErrSLAPolicyNotFound) {
+				return fmt.Errorf("sla: policy not found: %w", ErrNotFound)
+			}
+			return err
 		}
+		return s.auditLog(ctx, "sla.policy.delete", "sla_policy", id, "policy removed", nil)
+	})
+	if err != nil {
 		return err
 	}
 	s.refreshAll()
-	if err := s.auditLog(ctx, "sla.policy.delete", "sla_policy", id, "policy removed", nil); err != nil {
-		return err
-	}
 	return nil
 }
 

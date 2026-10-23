@@ -381,21 +381,31 @@ func TestTransitionGuardsAreEnforcedAndReportingIsUseful(t *testing.T) {
 
 func TestCommentStampsFirstResponse(t *testing.T) {
 	e := newEnv(t)
-	ctx := e.as("agent")
-	tkt := e.create(ctx, CreateInput{Title: "first response timing"})
+	tkt := e.create(e.as("requester"), CreateInput{Title: "first response timing"})
 
 	if tkt.FirstResponseAt != nil {
 		t.Fatal("a new ticket has not been responded to")
 	}
-	if _, err := e.svc.AddComment(ctx, tkt.ID, "we are on it", "public", "comment"); err != nil {
+	// The requester's own reply is not a first response. SLA uses the same rule.
+	if _, err := e.svc.AddComment(e.as("requester"), tkt.ID, "any update?", "public", "comment"); err != nil {
 		t.Fatal(err)
 	}
-	after, err := e.svc.Get(ctx, tkt.ID)
+	still, err := e.svc.Get(e.as("agent"), tkt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if still.FirstResponseAt != nil {
+		t.Fatal("a requester reply must not stamp first_response_at")
+	}
+	if _, err := e.svc.AddComment(e.as("agent"), tkt.ID, "we are on it", "public", "comment"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := e.svc.Get(e.as("agent"), tkt.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if after.FirstResponseAt == nil {
-		t.Error("the first public reply must stamp first_response_at")
+		t.Error("the first staff public reply must stamp first_response_at")
 	}
 }
 
