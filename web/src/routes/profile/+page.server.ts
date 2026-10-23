@@ -136,6 +136,10 @@ export const actions: Actions = {
 		if (!(file instanceof File) || file.size === 0) {
 			return actionFail({ status: 400, message: 'Choose an image.' });
 		}
+		// Same cap as the API (maxAvatarBytes = 2<<20).
+		if (file.size > 2 * 1024 * 1024) {
+			return actionFail({ status: 400, message: 'Avatar must be a non-empty image under 2MB.' });
+		}
 		const body = new FormData();
 		body.set('file', file, file.name);
 		const headers: Record<string, string> = {};

@@ -16,6 +16,9 @@
 	let confirmPassword = $state('');
 	let avatarPreview = $state('');
 	let avatarBroken = $state(false);
+	let avatarError = $state('');
+	/** API avatar cap (maxAvatarBytes = 2<<20). */
+	const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 	let copied = $state('');
 
 	const user = $derived(data.user);
@@ -50,8 +53,15 @@
 		const input = event.currentTarget as HTMLInputElement;
 		const file = input.files?.[0];
 		avatarBroken = false;
+		avatarError = '';
 		if (!file) {
 			avatarPreview = '';
+			return;
+		}
+		if (file.size > MAX_AVATAR_BYTES) {
+			avatarError = 'Avatar must be a non-empty image under 2MB.';
+			avatarPreview = '';
+			input.value = '';
 			return;
 		}
 		const reader = new FileReader();
@@ -221,10 +231,16 @@
 				<p class="text-sm opacity-70">
 					Once confirmed, sign-in will prompt for your 6-digit authenticator code when MFA is enabled.
 				</p>
+				<div class="sr-only" aria-live="polite">
+					{#if enrollment}
+						Authenticator setup is ready. Scan the QR code or copy the secret, then enter the 6-digit code.
+					{/if}
+				</div>
 				{#if enrollment}
 					<div class="mt-2 grid gap-4 sm:grid-cols-[11rem_1fr] sm:items-start">
 						<div class="w-44 max-w-full rounded-box bg-white p-2">
 							{#if enrollment.svg}
+								<!-- qrSvg encodes the otpauth URL as modules only; no user string is embedded in the SVG. -->
 								<div class="[&>svg]:h-auto [&>svg]:w-full">
 									{@html enrollment.svg}
 								</div>
@@ -295,14 +311,26 @@
 						{avatarPreview ? 'Preview of the image you selected. Upload to save it.' : 'Current avatar'}
 					</p>
 				</div>
+				{#if avatarError}
+					<div class="alert alert-error alert-soft text-sm"><span>{avatarError}</span></div>
+				{/if}
 				<form
 					method="POST"
 					action="?/avatar"
 					enctype="multipart/form-data"
 					class="flex flex-wrap items-end gap-3"
+					onsubmit={(event) => {
+						const field = event.currentTarget.elements.namedItem('file');
+						const file = field instanceof HTMLInputElement ? field.files?.[0] : undefined;
+						if (file && file.size > MAX_AVATAR_BYTES) {
+							event.preventDefault();
+							avatarError = 'Avatar must be a non-empty image under 2MB.';
+						}
+					}}
 					use:enhance={enhanceForm({
 						onSuccess: () => {
 							avatarPreview = '';
+							avatarError = '';
 						}
 					})}
 				>

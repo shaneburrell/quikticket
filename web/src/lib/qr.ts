@@ -405,6 +405,8 @@ export function qrMatrix(text: string): boolean[][] | null {
 /**
  * qrSvg renders `text` as a scannable SVG (white quiet zone, black modules).
  * Returns an empty string when the payload is too long for version 15.
+ * The markup is safe to inject with {@html}: `text` is encoded as module
+ * coordinates only, and no caller-supplied string is embedded in the SVG.
  */
 export function qrSvg(text: string): string {
 	const matrix = qrMatrix(text);

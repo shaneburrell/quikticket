@@ -17,6 +17,31 @@
 	let query = $state('');
 	let sel = $state(0);
 	let input = $state<HTMLInputElement>();
+	let dialog = $state<HTMLDialogElement>();
+	let helpDialog = $state<HTMLDialogElement>();
+	/** Element that had focus when a dialog opened; restored when the last one closes. */
+	let opener = $state<HTMLElement | null>(null);
+
+	function captureOpener() {
+		const current = document.activeElement;
+		if (current instanceof HTMLElement) opener = current;
+	}
+
+	function restoreOpener() {
+		const el = opener;
+		opener = null;
+		if (el?.isConnected) el.focus();
+	}
+
+	function openHelp() {
+		if (!opener) captureOpener();
+		open = false;
+		helpOpen = true;
+	}
+
+	function closeHelp() {
+		helpOpen = false;
+	}
 
 	type Entry = {
 		key: string;
@@ -90,7 +115,7 @@
 			key: 'act:help',
 			label: 'Keyboard shortcuts (?)',
 			hint: 'help',
-			run: () => (helpOpen = true),
+			run: openHelp,
 			words: 'keyboard shortcuts help keys hotkeys'
 		}
 	]);
@@ -179,15 +204,44 @@
 	});
 
 	function show() {
+		if (!opener) captureOpener();
+		helpOpen = false;
 		open = true;
 		query = '';
 		sel = 0;
+	}
+
+	function closePalette() {
+		open = false;
 	}
 	// the navbar button (and anything else) can raise the palette too
 	$effect(() => {
 		const h = () => show();
 		window.addEventListener('qt-palette', h);
 		return () => window.removeEventListener('qt-palette', h);
+	});
+
+	// Native showModal traps focus. Closing the last dialog returns focus to the opener.
+	$effect(() => {
+		if (!dialog) return;
+		if (open) {
+			if (!dialog.open) dialog.showModal();
+			return;
+		}
+		if (!dialog.open) return;
+		dialog.close();
+		if (!helpOpen) restoreOpener();
+	});
+
+	$effect(() => {
+		if (!helpDialog) return;
+		if (helpOpen) {
+			if (!helpDialog.open) helpDialog.showModal();
+			return;
+		}
+		if (!helpDialog.open) return;
+		helpDialog.close();
+		if (!open) restoreOpener();
 	});
 
 	// Autofocus whenever the palette opens (and the input has mounted).
@@ -233,7 +287,7 @@
 			if (e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented || typing(e.target)) return;
 			if (e.key === '?') {
 				e.preventDefault();
-				helpOpen = true;
+				openHelp();
 				return;
 			}
 			if (gPending) {
@@ -256,7 +310,7 @@
 			return;
 		}
 		if (e.key === 'Escape') {
-			open = false;
+			closePalette();
 		} else if (e.key === 'ArrowDown') {
 			e.preventDefault();
 			sel = Math.min(sel + 1, entries.length - 1);
@@ -282,10 +336,18 @@
 
 <svelte:window onkeydown={keys} />
 
-{#if open}
-	<div class="modal modal-open" role="dialog" aria-modal="true" aria-label="command palette">
+<dialog
+	bind:this={dialog}
+	class="modal"
+	aria-label="command palette"
+	oncancel={(e) => {
+		e.preventDefault();
+		closePalette();
+	}}
+>
+	{#if open}
 		<!-- click-away catcher: the modal box is the only thing that stays up -->
-		<button class="modal-backdrop" onclick={() => (open = false)} aria-label="close palette">close</button>
+		<button type="button" class="modal-backdrop" tabindex="-1" onclick={closePalette} aria-label="close palette">close</button>
 		<div class="modal-box max-w-lg p-0 shadow-2xl">
 			<div class="flex items-center gap-2 px-4">
 				<Icon name="search" class="size-4 shrink-0 opacity-50" />
@@ -330,16 +392,24 @@
 				<span class="ml-auto">⌘K / Ctrl+K</span>
 			</div>
 		</div>
-	</div>
-{/if}
+	{/if}
+</dialog>
 
-{#if helpOpen}
-	<div class="modal modal-open" role="dialog" aria-modal="true" aria-labelledby="qt-help-title">
-		<button class="modal-backdrop" onclick={() => (helpOpen = false)} aria-label="close shortcuts">close</button>
+<dialog
+	bind:this={helpDialog}
+	class="modal"
+	aria-labelledby="qt-help-title"
+	oncancel={(e) => {
+		e.preventDefault();
+		closeHelp();
+	}}
+>
+	{#if helpOpen}
+		<button type="button" class="modal-backdrop" tabindex="-1" onclick={closeHelp} aria-label="close shortcuts">close</button>
 		<div class="modal-box max-w-md">
 			<div class="flex items-center justify-between">
 				<h3 id="qt-help-title" class="text-lg font-semibold">Keyboard shortcuts</h3>
-				<button type="button" class="btn btn-ghost btn-xs btn-square" aria-label="Close" onclick={() => (helpOpen = false)}>
+				<button type="button" class="btn btn-ghost btn-xs btn-square" aria-label="Close" onclick={closeHelp}>
 					<Icon name="x" class="size-4" />
 				</button>
 			</div>
@@ -359,5 +429,5 @@
 				Type a record number such as INC-123 or CHG-4 in the palette to jump straight to it.
 			</p>
 		</div>
-	</div>
-{/if}
+	{/if}
+</dialog>
