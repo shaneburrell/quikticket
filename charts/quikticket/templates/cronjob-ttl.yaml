@@ -1,4 +1,4 @@
-{{- if .Values.ephemeral.ttl.enabled }}
+{{- if and .Values.ephemeral.ttl.enabled (eq (include "quikticket.wantApp" .) "true") }}
 {{- /* Ephemeral namespaces carry a shelf life: scripts/ephemeral.sh stamps
   the namespace with qt.io/expire-at=<RFC3339>; this CronJob reads its own
   namespace and self-destructs (and with it everything: helm release, CNPG
@@ -19,8 +19,11 @@ metadata:
   labels:
     {{- include "quikticket.componentLabels" (dict "root" $ "component" "ttl") | nindent 4 }}
 rules:
+  # resourceNames limits delete/get to this release's namespace. Without it
+  # the TTL job could delete every namespace in the cluster.
   - apiGroups: [""]
     resources: ["namespaces"]
+    resourceNames: [{{ .Release.Namespace | quote }}]
     verbs: ["get", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

@@ -1,4 +1,4 @@
-{{- if .Values.postgres.cnpg.enabled }}
+{{- if and .Values.postgres.cnpg.enabled (eq (include "quikticket.wantDB" .) "true") }}
 {{- /* CloudNativePG must already exist in the cluster (operator installed
   cluster-wide — see docs/DEPLOY_K8S.md). This template owns the namespace
   objects: one cluster, one pooled service, scheduled backups. */}}
@@ -54,11 +54,10 @@ spec:
         {{- if .Values.postgres.cnpg.appRole.create }}
         # The RLS migration expects quikticket_app to exist (its own CREATE
         # ROLE is IF-NOT-EXISTS guarded); the initdb owner has no CREATEROLE,
-        # so the superuser pass at initdb creates it. NOLOGIN: in Kubernetes
-        # nothing connects as this role (the app connects as the owner) — it
-        # exists as the RLS/grants subject, so the placeholder password is
-        # inert. SET ROLE still works for the RLS drill.
-        - {{ printf "CREATE ROLE %s WITH NOLOGIN PASSWORD '%s' NOSUPERUSER NOCREATEROLE NOCREATEDB;" .Values.postgres.cnpg.appRole.name .Values.postgres.cnpg.appRole.password | quote }}
+        # so the superuser pass at initdb creates it. NOLOGIN and no
+        # PASSWORD: nothing in Kubernetes connects as this role, so the chart
+        # does not commit one. SET ROLE still works for the RLS drill.
+        - {{ printf "CREATE ROLE %s WITH NOLOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB;" .Values.postgres.cnpg.appRole.name | quote }}
         {{- end }}
       {{- end }}
   storage:
@@ -75,6 +74,7 @@ spec:
   # under spec.postgresql.parameters; the old spec.params field is gone.)
   postgresql:
     parameters:
+      max_connections: {{ .Values.postgres.cnpg.maxConnections | quote }}
       tcp_keepalives_idle: "5"
       tcp_keepalives_interval: "2"
       tcp_keepalives_count: "3"
@@ -116,6 +116,9 @@ spec:
   type: rw
   pgbouncer:
     poolMode: {{ .Values.postgres.cnpg.pooler.mode }}
+    parameters:
+      max_client_conn: {{ .Values.postgres.cnpg.pooler.maxClientConn | quote }}
+      default_pool_size: {{ .Values.postgres.cnpg.pooler.defaultPoolSize | quote }}
 {{- end }}
 {{- if .Values.postgres.cnpg.backup.enabled }}
 ---

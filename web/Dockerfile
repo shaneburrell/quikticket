@@ -11,7 +11,10 @@ COPY . .
 
 # Kit 3 derives its "self" origin as https (the node adapter assumes a
 # TLS-terminating proxy), so over plain HTTP every form POST fails Kit's CSRF
-# check. Compose bakes the plain dev origin in; TLS deployments leave it empty.
+# check. This is a build arg, not a runtime env: Kit bakes
+# kit.csrf.trustedOrigins while `npm run build` runs. Compose, kind-up, and
+# CI pass PUBLIC_WEB_TRUSTED_ORIGINS (the chart value web.trustedOrigins).
+# TLS deployments may leave it empty.
 ARG PUBLIC_WEB_TRUSTED_ORIGINS=
 RUN npm run build
 

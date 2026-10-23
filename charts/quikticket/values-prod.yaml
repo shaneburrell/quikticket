@@ -1,9 +1,11 @@
 # Production: three control-plane pods, three Postgres, backups to object
-# store, everything pulled from the project registry by tag.
+# store. Empty image tags resolve to Chart.appVersion. A release sets
+# image.tag and webImage.tag to the git tag CI published (v1.2.3). Never
+# deploy the floating tag latest. No registry password lives in this file.
 image:
-  tag: "latest"   # release workflow also pushes v-tags; pin per deploy
+  tag: ""
 webImage:
-  tag: "latest"
+  tag: ""
 
 secret:
   # external-secrets renders this Secret from the org ClusterSecretStore;
@@ -14,6 +16,11 @@ config:
   env: production
   publicUrl: https://quikticket.example.com
   allowedOrigins: https://quikticket.example.com
+  # Ingress pod CIDR so RealIP and per-IP rate limits see the client.
+  # Narrow this to the cluster's actual pod CIDR if it is not 10/8.
+  trustedProxies: "10.0.0.0/8"
+  worker:
+    enabled: false   # worker Deployment owns the loop; API pods must not
   storage:
     driver: s3
     s3:
@@ -48,11 +55,20 @@ postgres:
     instances: 3
     storageSize: 100Gi
     imageCatalogName: postgresql-minimal-trixie
+    # API hpa max 10 * dbMaxConns 20 = 200
+    # worker 2 * 20 = 40
+    # pooler 2 * defaultPoolSize 20 = 40
+    # superuser, replication, monitoring ~ 30
+    # sum 310, limit 350.
+    maxConnections: 350
     extensions:
       - name: pgvector
     postInitApplicationSQL:
       - CREATE EXTENSION IF NOT EXISTS vector;
-    pooler: {enabled: true, size: 2, mode: transaction}
+      - CREATE EXTENSION IF NOT EXISTS pg_trgm;
+      - CREATE EXTENSION IF NOT EXISTS citext;
+    # maxClientConn 10 * 20 + headroom. The app connects to -rw, not this pool.
+    pooler: {enabled: true, size: 2, mode: transaction, appUsesPool: false, maxClientConn: 220, defaultPoolSize: 20}
     backup:
       enabled: true
       destinationPath: s3://quikticket-pg-backups/prod

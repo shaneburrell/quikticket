@@ -5,6 +5,9 @@ config:
   env: development
   logLevel: debug
   webhookAllowPrivate: true   # allow in-cluster webhooks during PR tests
+  worker:
+    enabled: false
+  trustedProxies: ""          # dev: do not trust X-Forwarded-For
   storage:
     driver: local   # single-node only; ephemeral data dies with the pod
 
@@ -39,10 +42,14 @@ postgres:
     # migrations require CREATE EXTENSION vector → mount pgvector via the
     # official CNPG extension catalog (k8s ≥1.35 ImageVolume).
     imageCatalogName: postgresql-minimal-trixie
+    # API 1 * 20 + worker 1 * 20 + overhead ~ 20. Limit 100.
+    maxConnections: 100
     extensions:
       - name: pgvector
     postInitApplicationSQL:
       - CREATE EXTENSION IF NOT EXISTS vector;
+      - CREATE EXTENSION IF NOT EXISTS pg_trgm;
+      - CREATE EXTENSION IF NOT EXISTS citext;
     pooler:
       enabled: false   # one app, one pool (pgx); a pooler would just add hops
     backup:

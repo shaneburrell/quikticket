@@ -7,6 +7,9 @@
 # Namespace is stamped qt.io/expire-at (now + TTL_HOURS, default 72); the
 # in-namespace TTL CronJob (ephemeral.ttl) self-destructs at the deadline,
 # which is how a forgotten PR disappears even if nobody calls destroy.
+#
+# Manual. GitHub Actions does not call this script: CI has no cluster
+# credentials. An operator with kubectl + helm runs create/destroy.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.local/bin:$PATH"
@@ -65,7 +68,8 @@ create() {
   local db_user db_pass
   db_user=$(kubectl -n "$NS" get secret "$secret" -o jsonpath='{.data.username}' | base64 -d)
   db_pass=$(kubectl -n "$NS" get secret "$secret" -o jsonpath='{.data.password}' | base64 -d)
-  local dsn="postgres://${db_user}:${db_pass}@quikticket-pg-rw.${NS}.svc.cluster.local:5432/quikticket?sslmode=disable"
+  # require encrypts. Prod DSNs use verify-full plus the CNPG CA (docs/DEPLOY_K8S.md).
+  local dsn="postgres://${db_user}:${db_pass}@quikticket-pg-rw.${NS}.svc.cluster.local:5432/quikticket?sslmode=require"
   local session; session=$(openssl rand -hex 32)
 
   # Pass 2: the app, on its own database.
@@ -94,7 +98,7 @@ create() {
     local su_user su_pass
     su_user=$(kubectl -n "$NS" get secret quikticket-pg-superuser -o jsonpath='{.data.username}' | base64 -d)
     su_pass=$(kubectl -n "$NS" get secret quikticket-pg-superuser -o jsonpath='{.data.password}' | base64 -d)
-    seed_url="postgres://${su_user}:${su_pass}@quikticket-pg-rw.${NS}.svc.cluster.local:5432/quikticket?sslmode=disable"
+    seed_url="postgres://${su_user}:${su_pass}@quikticket-pg-rw.${NS}.svc.cluster.local:5432/quikticket?sslmode=require"
   fi
   kubectl -n "$NS" delete job qt-seed --ignore-not-found >/dev/null
   kubectl apply -f - <<EOF

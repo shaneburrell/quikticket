@@ -1,7 +1,22 @@
-{{- if .Values.migrations.enabled }}
+{{- if and .Values.migrations.enabled (eq (include "quikticket.wantApp" .) "true") }}
 {{- /* Migrations are gated: a helm hook Job runs them before the new pods
-  start, so two replicas never race the schema. goose up; the chart never
-  runs migrate down outside a deliberate rollback. */}}
+  start, so two replicas never race the schema. The Job's ConfigMap and
+  ServiceAccount are their own hooks at weight -10 (see configmap.yaml);
+  a non-hook object does not exist yet on the first install.
+  backoffLimit retries while CloudNativePG is still starting on the app
+  pass. goose up; the chart never runs migrate down outside a rollback. */}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "quikticket.fullname" . }}-migrate
+  labels:
+    {{- include "quikticket.componentLabels" (dict "root" $ "component" "migrate") | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+automountServiceAccountToken: false
+---
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -9,9 +24,9 @@ metadata:
   labels:
     {{- include "quikticket.componentLabels" (dict "root" $ "component" "migrate") | nindent 4 }}
   annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation
 spec:
   backoffLimit: {{ .Values.migrations.backoffLimit }}
   ttlSecondsAfterFinished: 600
@@ -20,11 +35,12 @@ spec:
       labels:
         {{- include "quikticket.componentLabels" (dict "root" $ "component" "migrate") | nindent 8 }}
     spec:
-      restartPolicy: Never
-      serviceAccountName: {{ include "quikticket.serviceAccountName" . }}
+      restartPolicy: OnFailure
+      serviceAccountName: {{ include "quikticket.fullname" . }}-migrate
       {{- include "quikticket.imagePullSecrets" . | nindent 6 }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: 30
       containers:
         - name: migrate
           image: {{ include "quikticket.apiImage" . }}
@@ -33,12 +49,17 @@ spec:
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           env:
-            - name: QUIK_DATABASE_URL
-              valueFrom: {secretKeyRef: {name: {{ include "quikticket.secretName" . }}, key: QUIK_DATABASE_URL}}
+            {{- include "quikticket.databaseEnv" (dict "root" . "role" "direct") | nindent 12 }}
             - name: QUIK_SESSION_SECRET
-              valueFrom: {secretKeyRef: {name: {{ include "quikticket.secretName" . }}, key: QUIK_SESSION_SECRET}}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "quikticket.secretName" . }}
+                  key: QUIK_SESSION_SECRET
             - name: QUIK_ENV
-              valueFrom: {configMapKeyRef: {name: {{ include "quikticket.fullname" . }}, key: QUIK_ENV}}
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "quikticket.fullname" . }}-hook
+                  key: QUIK_ENV
             - name: QUIK_LOG_LEVEL
               value: info
           volumeMounts:

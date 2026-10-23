@@ -8,6 +8,11 @@
 nameOverride: ""
 fullnameOverride: ""
 
+# all renders the database and the app (kind, ephemeral, a second-pass install).
+# Argo splits a same-release CloudNativePG install: database, then app.
+# See deploy/argocd/apps/environments.yaml and docs/DEPLOY_K8S.md.
+install: all
+
 image:
   # Registry path of the api+worker image (same binary, different subcommand).
   repository: ghcr.io/shaneburrell/quikticket/api
@@ -29,8 +34,28 @@ secret:
   create: false
   name: ""            # defaults to <fullname>-secrets
   sessionSecret: ""    # QUIK_SESSION_SECRET
-  databaseUrl: ""      # QUIK_DATABASE_URL
+  # Direct CNPG -rw DSN. Worker, migrate, and the API (LISTEN shares the
+  # query pool) all read this as QUIK_DATABASE_URL. Do not put the
+  # transaction-mode pooler here.
+  databaseUrl: ""
+  # Optional pooler DSN, stored as QUIK_DATABASE_POOL_URL. The binary does
+  # not read it. pooler.appUsesPool substitutes it into the API only.
+  databasePoolUrl: ""
   existingSecret: ""   # when set, consumed as-is (external-secrets output)
+  # Written into the Secret only when secret.create and the value is non-empty.
+  # With existingSecret, appEnv mounts each key optional:true so a missing
+  # key does not crash the pod or the template.
+  optional:
+    QUIK_SMTP_HOST: ""
+    QUIK_SMTP_PORT: ""
+    QUIK_SMTP_USERNAME: ""
+    QUIK_SMTP_PASSWORD: ""
+    QUIK_SMTP_FROM: ""
+    QUIK_OIDC_CLIENT_SECRET: ""
+    QUIK_LLM_API_KEY: ""
+    QUIK_S3_ACCESS_KEY: ""
+    QUIK_S3_SECRET_KEY: ""
+    QUIK_EMAILIN_PASSWORD: ""
 
 config:
   env: production
@@ -38,12 +63,14 @@ config:
   logFormat: json
   publicUrl: https://quikticket.example.com
   allowedOrigins: https://quikticket.example.com
+  # Empty: RealIP ignores X-Forwarded-For. Prod sets the ingress pod CIDR.
+  trustedProxies: ""
   mcp:
     enabled: true
     requireToken: true
   worker:
-    enabled: true    # the api Deployment also embeds a worker only if true;
-                     # with a worker Deployment, run the api with false.
+    enabled: false   # the api Deployment also embeds a worker only if true;
+                     # a worker Deployment already exists, so leave this false.
   webhookAllowPrivate: false
   # Off until mail, an IdP, or an external channel is configured.
   passwordReset: false
@@ -60,6 +87,7 @@ config:
   autoMigrate: false
   auditRetentionDays: 365
   authMaxSessions: 5
+  # Per-process pgx pool. Connection budget is in postgres.cnpg.maxConnections.
   dbMaxConns: 20
   rate:
     rps: 25
@@ -93,6 +121,9 @@ web:
     requests: {cpu: 50m, memory: 96Mi}
     limits: {cpu: 500m, memory: 256Mi}
   # Baked into the image at build time (adapter-node CSRF origin check).
+  # Not a runtime env. CI and local builds pass it as
+  # --build-arg PUBLIC_WEB_TRUSTED_ORIGINS. TLS sites may leave it empty;
+  # Kit treats https as its own origin. Plain HTTP must list every origin.
   trustedOrigins: https://quikticket.example.com
 
 service:
@@ -115,6 +146,31 @@ ingress:
 
 networkPolicy:
   enabled: true
+
+# /metrics on its own port (QUIK_METRICS_ADDR). The main router drops /metrics
+# when this is set. ServiceMonitor stays off so helm lint does not require
+# the Prometheus Operator CRDs.
+metrics:
+  enabled: true
+  port: 9090
+  scrapeNamespace: monitoring
+  serviceMonitor:
+    enabled: false
+    labels: {}
+    interval: 30s
+  # Example alerts. Not rendered. Apply only if the PrometheusRule CRD exists.
+  # Confirm the series names against the CNPG version you run.
+  #   - alert: QuikticketProbeFailure
+  #     expr: quikticket_probe_success{dependency="postgres"} == 0
+  #     for: 5m
+  #   - alert: QuikticketHTTP5xxRate
+  #     expr: |
+  #       sum(rate(quikticket_http_requests_total{status="5xx"}[5m]))
+  #         / sum(rate(quikticket_http_requests_total[5m])) > 0.05
+  #     for: 10m
+  #   - alert: QuikticketCNPGReplicationLag
+  #     expr: cnpg_pg_replication_lag > 30
+  #     for: 5m
 
 pdb:
   enabled: true
@@ -170,6 +226,15 @@ postgres:
     imageName: ghcr.io/cloudnative-pg/postgresql:18.6
     imageCatalogName: ""
     major: 18
+    # Direct connections (the app does not use the pooler):
+    #   API    hpa.maxReplicas 6 * dbMaxConns 20 = 120
+    #   worker replicas 2 * 20                   = 40
+    #   pooler size 2 * defaultPoolSize 20       = 40  (server side, if used)
+    #   superuser, replication, monitoring       ~ 20
+    #   sum 220, so the limit is 250.
+    # Prod HPA max is 10; values-prod raises this. Keep API embedded workers
+    # off (config.worker.enabled) or add another replicas * dbMaxConns.
+    maxConnections: 250
     # Pre-created Secret (username, password) used as bootstrap.initdb.secret.
     # Empty lets CNPG generate the owner password. Set this when the app DSN
     # must be known before the cluster exists (a sealed QUIK_DATABASE_URL).
@@ -178,26 +243,35 @@ postgres:
     # kube-image-keeper, set kube-image-keeper.enix.io/image-caching-policy
     # to ignore or the operator restart-loops the primary.
     inheritedLabels: {}
-    # e.g. [{name: pgvector}] — resolved from the catalog, or give an
-    # explicit image.reference without a catalog.
-    extensions: []
-    # SQL run once as superuser on the app database after initdb, e.g.
-    # ["CREATE EXTENSION IF NOT EXISTS vector;"] when mounting pgvector.
-    postInitApplicationSQL: []
+    # Image-volume extensions. The minimal-trixie catalog publishes pgvector
+    # only. pg_trgm and citext ship in the Postgres image (contrib); listing
+    # them here makes CNPG look for catalog images that do not exist. They
+    # are created in postInitApplicationSQL.
+    extensions:
+      - name: pgvector
+    postInitApplicationSQL:
+      - CREATE EXTENSION IF NOT EXISTS vector;
+      - CREATE EXTENSION IF NOT EXISTS pg_trgm;
+      - CREATE EXTENSION IF NOT EXISTS citext;
     # Role the RLS migration expects to exist (internal migration hardcodes
     # quikticket_app). CNPG's initdb owner has no CREATEROLE and 1.30's
     # managed.roles did not reconcile for us, so the chart creates it via
-    # initdb postInitApplicationSQL. The default password matches the
-    # migration's dev password; override per environment.
+    # initdb postInitApplicationSQL. NOLOGIN and no password: the chart does
+    # not commit one, and nothing in Kubernetes logs in as this role.
     appRole:
       create: true
       name: quikticket_app
-      password: "quikticket-app-dev"
-    # Connection pooling via CNPG's bundled pgbouncer.
+    # pgbouncer in transaction mode. The app does not connect here: worker
+    # advisory locks and API LISTEN need the -rw service. maxClientConn is
+    # the client-side cap if a query-only client is pointed at the pool
+    # later (6 * dbMaxConns 20 = 120, plus headroom).
     pooler:
       enabled: true
       size: 2
-      mode: pooling
+      mode: transaction
+      appUsesPool: false
+      maxClientConn: 160
+      defaultPoolSize: 20
     backup:
       enabled: false
       # object store for barman-cloud; endpoint/bucket/secret are required when enabled
@@ -217,4 +291,6 @@ ephemeral:
 # Migrations: a pre-upgrade Job (helm hook) so schema lands before new pods.
 migrations:
   enabled: true
-  backoffLimit: 3
+  # Retries while CloudNativePG is coming up on the app pass. A bad migration
+  # burns the same budget; the Argo two-pass is what keeps that rare.
+  backoffLimit: 12

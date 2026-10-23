@@ -1,4 +1,4 @@
-{{- if .Values.networkPolicy.enabled }}
+{{- if and .Values.networkPolicy.enabled (eq (include "quikticket.wantApp" .) "true") }}
 {{- /* Default-deny everything quikticket owns, then re-open exactly the
   edges it needs. Scoped to our own pods (part-of label) on purpose: an
   unscoped default-deny also cages co-located system peers — the first kind
@@ -56,6 +56,15 @@ spec:
     # namespace; we allow any source on the one service port (TLS terminates
     # upstream) rather than hard-coding an ingress-controller namespace.
     - ports: [{protocol: TCP, port: {{ .Values.service.apiPort }}}]
+    {{- if .Values.metrics.enabled }}
+    # Scrape /metrics from the monitoring namespace only. The dedicated
+    # metrics port is not open to the rest of the cluster.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.metrics.scrapeNamespace | default "monitoring" | quote }}
+      ports: [{protocol: TCP, port: {{ .Values.metrics.port }}}]
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

@@ -1,9 +1,19 @@
 ---
+# Two-pass install. A same-release CloudNativePG Cluster does not exist when
+# a pre-install migrate hook runs, so each environment is two Applications:
+#   wave 0  install=database  — Cluster, pooler, backup. No migrate Job.
+#   wave 1  install=app       — Deployments and the migrate hook.
+# Wave 1 starts after wave 0 is Healthy. The migrate Job also retries while
+# Postgres is still starting. This is the same order as scripts/ephemeral.sh
+# (migrations off until the cluster is Ready, then the app). See
+# docs/DEPLOY_K8S.md. Do not point QUIK_DATABASE_URL at the transaction pooler.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
-  name: quikticket-staging
+  name: quikticket-staging-db
   namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
 spec:
   project: quikticket
   source:
@@ -12,7 +22,58 @@ spec:
     path: charts/quikticket
     helm:
       valueFiles: [values-staging.yaml]
+      parameters:
+        - name: install
+          value: database
   destination: {server: https://kubernetes.default.svc, namespace: qt-staging}
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions: [CreateNamespace=true]
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: quikticket-staging
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  project: quikticket
+  source:
+    repoURL: https://github.com/shaneburrell/quikticket.git
+    targetRevision: main
+    path: charts/quikticket
+    helm:
+      valueFiles: [values-staging.yaml]
+      parameters:
+        - name: install
+          value: app
+  destination: {server: https://kubernetes.default.svc, namespace: qt-staging}
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions: [CreateNamespace=true]
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: quikticket-prod-db
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  project: quikticket
+  source:
+    repoURL: https://github.com/shaneburrell/quikticket.git
+    # Prod pins to release tags; bump this ref via PR — that PR is the review.
+    # Keep quikticket-prod on the same revision.
+    targetRevision: v1.1.0
+    path: charts/quikticket
+    helm:
+      valueFiles: [values-prod.yaml]
+      parameters:
+        - name: install
+          value: database
+  destination: {server: https://kubernetes.default.svc, namespace: qt-prod}
   syncPolicy:
     automated: {prune: true, selfHeal: true}
     syncOptions: [CreateNamespace=true]
@@ -22,15 +83,19 @@ kind: Application
 metadata:
   name: quikticket-prod
   namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   project: quikticket
   source:
     repoURL: https://github.com/shaneburrell/quikticket.git
-    # Prod pins to release tags; bump this ref via PR — that PR is the review.
     targetRevision: v1.1.0
     path: charts/quikticket
     helm:
       valueFiles: [values-prod.yaml]
+      parameters:
+        - name: install
+          value: app
   destination: {server: https://kubernetes.default.svc, namespace: qt-prod}
   syncPolicy:
     automated: {prune: true, selfHeal: true}

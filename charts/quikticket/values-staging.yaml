@@ -1,9 +1,10 @@
 # Staging: same shape as prod, one size down. Real backups, real TLS,
 # independent secrets so a staging leak is not a prod leak.
+# Empty tags resolve to Chart.appVersion. Releases set the git tag. Never latest.
 image:
-  tag: "latest"
+  tag: ""
 webImage:
-  tag: "latest"
+  tag: ""
 
 secret:
   existingSecret: quikticket-secrets
@@ -12,6 +13,9 @@ config:
   env: staging
   publicUrl: https://staging.quikticket.example.com
   allowedOrigins: https://staging.quikticket.example.com
+  trustedProxies: "10.0.0.0/8"
+  worker:
+    enabled: false
   storage:
     driver: s3
     s3:
@@ -24,6 +28,8 @@ worker:
   replicas: 1
 web:
   replicas: 1
+  # Build-arg only. CI must pass this origin when it builds the web image.
+  trustedOrigins: https://staging.quikticket.example.com
 hpa:
   enabled: false
 
@@ -43,11 +49,16 @@ postgres:
     instances: 2
     storageSize: 20Gi
     imageCatalogName: postgresql-minimal-trixie
+    # API 2 * dbMaxConns 20 = 40, worker 1 * 20 = 20,
+    # pooler 1 * 20 = 20, overhead ~ 20. Limit 120.
+    maxConnections: 120
     extensions:
       - name: pgvector
     postInitApplicationSQL:
       - CREATE EXTENSION IF NOT EXISTS vector;
-    pooler: {enabled: true, size: 1, mode: transaction}
+      - CREATE EXTENSION IF NOT EXISTS pg_trgm;
+      - CREATE EXTENSION IF NOT EXISTS citext;
+    pooler: {enabled: true, size: 1, mode: transaction, appUsesPool: false, maxClientConn: 80, defaultPoolSize: 20}
     backup:
       enabled: true
       destinationPath: s3://quikticket-pg-backups/staging
