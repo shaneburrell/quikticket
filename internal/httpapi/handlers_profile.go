@@ -28,8 +28,9 @@ import (
 )
 
 const (
-	maxAvatarBytes  = 2 << 20
-	oidcStateCookie = "qt_oidc_state"
+	maxAvatarBytes     = 2 << 20
+	oidcStateCookie    = "qt_oidc_state"
+	oidcVerifierCookie = "qt_oidc_verifier"
 )
 
 // mountProfile registers the profile, password, session, and flag-gated
@@ -128,7 +129,8 @@ func (s *Server) handlePasswordResetRequest(w http.ResponseWriter, r *http.Reque
 		writeProblem(w, r, http.StatusBadRequest, "invalid_json", "expected {email}")
 		return
 	}
-	if err := s.Auth.RequestPasswordReset(r.Context(), in.Email); err != nil {
+	ctx := authn.WithRequestID(r.Context(), RequestIDFrom(r.Context()))
+	if err := s.Auth.RequestPasswordReset(ctx, in.Email); err != nil {
 		s.writeProfileErr(w, r, err)
 		return
 	}
@@ -177,9 +179,28 @@ func (s *Server) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
+	verifier, challenge, err := authn.NewPKCE()
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	s.setOIDCCookie(w, oidcStateCookie, state)
+	s.setOIDCCookie(w, oidcVerifierCookie, verifier)
+	q := url.Values{}
+	q.Set("response_type", "code")
+	q.Set("client_id", s.Cfg.OIDC.ClientID)
+	q.Set("redirect_uri", s.oidcRedirectURI())
+	q.Set("scope", "openid email profile")
+	q.Set("state", state)
+	q.Set("code_challenge", challenge)
+	q.Set("code_challenge_method", "S256")
+	http.Redirect(w, r, disc.AuthorizationEndpoint+"?"+q.Encode(), http.StatusFound)
+}
+
+func (s *Server) setOIDCCookie(w http.ResponseWriter, name, value string) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     oidcStateCookie,
-		Value:    state,
+		Name:     name,
+		Value:    value,
 		Path:     "/",
 		Domain:   s.Cfg.Security.CookieDomain,
 		MaxAge:   600,
@@ -187,13 +208,13 @@ func (s *Server) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 	})
-	q := url.Values{}
-	q.Set("response_type", "code")
-	q.Set("client_id", s.Cfg.OIDC.ClientID)
-	q.Set("redirect_uri", s.oidcRedirectURI())
-	q.Set("scope", "openid email profile")
-	q.Set("state", state)
-	http.Redirect(w, r, disc.AuthorizationEndpoint+"?"+q.Encode(), http.StatusFound)
+}
+
+func (s *Server) clearOIDCCookie(w http.ResponseWriter, name string) {
+	http.SetCookie(w, &http.Cookie{
+		Name: name, Value: "", Path: "/", Domain: s.Cfg.Security.CookieDomain,
+		MaxAge: -1, Secure: s.Cfg.Security.CookieSecure, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+	})
 }
 
 func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
@@ -202,12 +223,15 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cookie, err := r.Cookie(oidcStateCookie)
-	http.SetCookie(w, &http.Cookie{
-		Name: oidcStateCookie, Value: "", Path: "/", Domain: s.Cfg.Security.CookieDomain,
-		MaxAge: -1, Secure: s.Cfg.Security.CookieSecure, HttpOnly: true, SameSite: http.SameSiteLaxMode,
-	})
+	verifierCookie, verifierErr := r.Cookie(oidcVerifierCookie)
+	s.clearOIDCCookie(w, oidcStateCookie)
+	s.clearOIDCCookie(w, oidcVerifierCookie)
 	if err != nil || cookie.Value == "" || !authn.ConstantTimeEqual(cookie.Value, r.URL.Query().Get("state")) {
 		writeProblem(w, r, http.StatusBadRequest, "oidc_state", "sign-in state did not match; start again")
+		return
+	}
+	if verifierErr != nil || strings.TrimSpace(verifierCookie.Value) == "" {
+		writeProblem(w, r, http.StatusBadRequest, "oidc_pkce", "sign-in could not be verified; start again")
 		return
 	}
 	code := strings.TrimSpace(r.URL.Query().Get("code"))
@@ -215,9 +239,11 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, http.StatusBadRequest, "oidc_code", "the identity provider did not return a code")
 		return
 	}
-	email, err := s.oidcEmail(r.Context(), code)
+	email, err := s.oidcEmail(r.Context(), code, verifierCookie.Value)
 	if err != nil {
-		s.Logger.Warn("oidc callback", "err", err)
+		// Do not log the authorization code, state, or tokens. The error text
+		// from this path is a fixed sentence, not the provider payload.
+		s.Logger.Warn("oidc callback", "request_id", RequestIDFrom(r.Context()))
 		writeProblem(w, r, http.StatusBadGateway, "oidc_token", "could not complete sign-in with the identity provider")
 		return
 	}
@@ -261,7 +287,7 @@ func (s *Server) oidcDiscover(ctx context.Context) (oidcEndpoints, error) {
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return zero, errors.New("oidc issuer must be an http(s) URL")
 	}
-	if s.Cfg.Env == "prod" && u.Scheme != "https" {
+	if s.Cfg.IsProduction() && u.Scheme != "https" {
 		return zero, errors.New("oidc issuer must be https in production")
 	}
 	var disc oidcEndpoints
@@ -274,7 +300,7 @@ func (s *Server) oidcDiscover(ctx context.Context) (oidcEndpoints, error) {
 	return disc, nil
 }
 
-func (s *Server) oidcEmail(ctx context.Context, code string) (string, error) {
+func (s *Server) oidcEmail(ctx context.Context, code, verifier string) (string, error) {
 	disc, err := s.oidcDiscover(ctx)
 	if err != nil {
 		return "", err
@@ -284,6 +310,7 @@ func (s *Server) oidcEmail(ctx context.Context, code string) (string, error) {
 	form.Set("code", code)
 	form.Set("redirect_uri", s.oidcRedirectURI())
 	form.Set("client_id", s.Cfg.OIDC.ClientID)
+	form.Set("code_verifier", verifier)
 	if secret := s.Cfg.OIDC.ClientSecret; secret != "" {
 		form.Set("client_secret", secret)
 	}
@@ -303,13 +330,19 @@ func (s *Server) oidcEmail(ctx context.Context, code string) (string, error) {
 	if err := s.oidcGetJSON(ctx, disc.UserinfoEndpoint, token.AccessToken, &info); err != nil {
 		return "", err
 	}
-	if info.EmailVerified != nil && !*info.EmailVerified {
+	return oidcVerifiedEmail(info.Email, info.EmailVerified)
+}
+
+// oidcVerifiedEmail requires the email_verified claim to be present and exactly true.
+func oidcVerifiedEmail(email string, verified *bool) (string, error) {
+	if verified == nil || !*verified {
 		return "", errors.New("oidc email is not verified")
 	}
-	if strings.TrimSpace(info.Email) == "" {
+	email = strings.TrimSpace(email)
+	if email == "" {
 		return "", errors.New("oidc userinfo had no email")
 	}
-	return info.Email, nil
+	return email, nil
 }
 
 func (s *Server) oidcGetJSON(ctx context.Context, endpoint, bearer string, dest any) error {

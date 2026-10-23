@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -188,6 +189,19 @@ func (h *authHarness) login(tenantSlug, email, password string) (*http.Response,
 	return resp, body
 }
 
+func assertSameProblem(t *testing.T, a, b *httptest.ResponseRecorder) {
+	t.Helper()
+	if a.Result().StatusCode != b.Result().StatusCode {
+		t.Fatalf("status %d vs %d\n%s\n%s", a.Result().StatusCode, b.Result().StatusCode, a.Body.String(), b.Body.String())
+	}
+	ab, bb := decode(t, a), decode(t, b)
+	for _, key := range []string{"type", "title", "status", "code", "detail"} {
+		if fmt.Sprint(ab[key]) != fmt.Sprint(bb[key]) {
+			t.Errorf("problem %s: %v vs %v", key, ab[key], bb[key])
+		}
+	}
+}
+
 func sessionCookie(resp *http.Response) *http.Cookie {
 	for _, c := range resp.Cookies() {
 		if c.Name == authn.SessionCookieName {
@@ -228,6 +242,21 @@ func TestLoginIssuesSessionAndWhoamiResolves(t *testing.T) {
 	if body["email"] != email || body["role"] != "agent" || body["tenant"] != slug {
 		t.Errorf("whoami identity mismatch: %v", body)
 	}
+	var stored string
+	if err := h.pool.QueryRow(context.Background(), `
+		SELECT s.token_hash FROM sessions s
+		JOIN users u ON u.id = s.user_id
+		WHERE u.email::text = $1 AND s.revoked_at IS NULL
+		ORDER BY s.created_at DESC LIMIT 1`, email).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	want := authn.HashSessionToken(h.cfg.IsProduction(), h.cfg.SessionSecret, cookie.Value)
+	if stored != want {
+		t.Fatalf("stored session verifier does not match HashSessionToken")
+	}
+	if h.cfg.SessionSecret != "" && h.cfg.SessionSecret != config.DevSessionSecret() && stored == authn.HashToken(cookie.Value) {
+		t.Fatal("session verifier was not keyed with QUIK_SESSION_SECRET")
+	}
 	perms, _ := body["permissions"].([]any)
 	if len(perms) == 0 {
 		t.Error("whoami should report the effective permission set")
@@ -261,15 +290,21 @@ func TestLockoutAfterRepeatedFailures(t *testing.T) {
 		last = h.do(http.MethodPost, "/api/v1/auth/login",
 			map[string]any{"email": email, "password": "bad-password", "tenant": slug}, nil)
 	}
-	if last.Result().StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("expected lockout (429), got %d: %s", last.Result().StatusCode, last.Body.String())
-	}
+	unknown := h.do(http.MethodPost, "/api/v1/auth/login",
+		map[string]any{"email": "ghost-" + uuid.NewString()[:8] + "@example.test", "password": "whatever", "tenant": slug}, nil)
+	assertSameProblem(t, last, unknown)
 
-	// Even the correct password is refused while locked.
+	// The correct password is still refused, and the body matches an unknown account.
 	goodResp := h.do(http.MethodPost, "/api/v1/auth/login",
 		map[string]any{"email": email, "password": good, "tenant": slug}, nil)
-	if goodResp.Result().StatusCode != http.StatusTooManyRequests {
-		t.Errorf("correct password accepted while locked: %d", goodResp.Result().StatusCode)
+	assertSameProblem(t, goodResp, unknown)
+	var until *time.Time
+	if err := h.pool.QueryRow(context.Background(),
+		`SELECT locked_until FROM auth_attempts WHERE email = $1`, email).Scan(&until); err != nil {
+		t.Fatal(err)
+	}
+	if until == nil || !until.After(time.Now().Add(-time.Second)) {
+		t.Fatalf("server-side lockout was not recorded: %v", until)
 	}
 
 	// Unlock for cleanliness.

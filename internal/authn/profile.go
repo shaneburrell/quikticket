@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/shaneburrell/quikticket/internal/authz"
 	"github.com/shaneburrell/quikticket/internal/db"
 	"github.com/shaneburrell/quikticket/internal/notify"
 	"github.com/shaneburrell/quikticket/internal/repo"
@@ -22,7 +23,38 @@ const (
 	maxLocale      = 35
 	maxTimezone    = 64
 	resetTTL       = time.Hour
+	// resetCoalesceWindow keeps a fresh reset link valid when the same account
+	// asks again immediately. A later request still replaces it.
+	resetCoalesceWindow = 2 * time.Minute
 )
+
+type requestIDKey struct{}
+
+// WithRequestID attaches a correlation id that password-reset logs may record.
+// The reset URL and token are never logged.
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, strings.TrimSpace(id))
+}
+
+func requestID(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	if id == "" {
+		return "none"
+	}
+	return id
+}
+
+// requireSelf refuses a call whose user id is not the actor on ctx.
+func requireSelf(ctx context.Context, userID string) error {
+	actor, ok := tenant.FromContext(ctx)
+	if !ok || actor.UserID == "" || actor.TenantID == "" {
+		return authz.ErrNoActor
+	}
+	if userID != actor.UserID {
+		return authz.ErrDenied{Permission: "self"}
+	}
+	return nil
+}
 
 // Profile errors are safe to show to the caller.
 var (
@@ -63,6 +95,9 @@ type SessionView struct {
 // UpdateProfile writes display name, title, phone, locale and timezone.
 // Display name is required. Empty locale and timezone fall back to en-US and UTC.
 func (s *Service) UpdateProfile(ctx context.Context, userID string, in ProfileInput) (repo.User, error) {
+	if err := requireSelf(ctx, userID); err != nil {
+		return repo.User{}, err
+	}
 	name := strings.TrimSpace(in.DisplayName)
 	if name == "" {
 		return repo.User{}, ErrDisplayNameRequired
@@ -167,6 +202,9 @@ func applyPasswordChange(stored, current, next string) (string, error) {
 // should pass it; cookie-authenticated callers that predate that parameter keep
 // the session most recently touched by authentication middleware.
 func (s *Service) ChangePassword(ctx context.Context, userID, current, next string, currentSessionID ...string) error {
+	if err := requireSelf(ctx, userID); err != nil {
+		return err
+	}
 	user, err := s.ident().UserByID(ctx, userID)
 	if err != nil {
 		return err
@@ -207,6 +245,9 @@ func (s *Service) ChangePassword(ctx context.Context, userID, current, next stri
 // ListSessions returns the caller's live sessions. currentID is marked current
 // and is never required to be present (API tokens have no session).
 func (s *Service) ListSessions(ctx context.Context, userID, currentID string) ([]SessionView, error) {
+	if err := requireSelf(ctx, userID); err != nil {
+		return nil, err
+	}
 	rows, err := s.ident().ListLiveSessions(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -225,6 +266,9 @@ func (s *Service) ListSessions(ctx context.Context, userID, currentID string) ([
 // RevokeOtherSession revokes one session owned by userID. The caller's own
 // session id is refused so a logout of "this browser" stays on the logout route.
 func (s *Service) RevokeOtherSession(ctx context.Context, userID, currentID, targetID string) error {
+	if err := requireSelf(ctx, userID); err != nil {
+		return err
+	}
 	targetID = strings.TrimSpace(targetID)
 	if targetID == "" {
 		return ErrSessionNotFound
@@ -243,25 +287,41 @@ func (s *Service) RevokeOtherSession(ctx context.Context, userID, currentID, tar
 	return nil
 }
 
-// RequestPasswordReset stores a one-hour token and mails the link. An unknown
+// RequestPasswordReset stores a one-hour token and queues the link. An unknown
 // address is a success, so the route cannot be used to enumerate accounts.
-// An empty SMTP host logs the link and still succeeds.
+// The reset URL and token are never written to the log. Repeat requests for
+// the same account inside resetCoalesceWindow keep the existing link.
 func (s *Service) RequestPasswordReset(ctx context.Context, email string) error {
 	if s.cfg == nil || !s.cfg.Flags.PasswordReset {
 		return ErrFeatureDisabled
 	}
+	// Same line for known, unknown, and coalesced requests. Nothing secret.
+	s.logger.Info("password reset requested", "request_id", requestID(ctx))
+	// Spend a token generation on every call, including addresses we will not mail,
+	// so an early return is not a cheaper path that skips all work.
+	burn, err := NewToken(32)
+	if err != nil {
+		return err
+	}
+	_ = HashToken(burn)
 	email = NormalizeEmail(email)
 	if email == "" || !strings.Contains(email, "@") {
+		s.burnResetLookup(ctx)
 		return nil
 	}
 	user, err := s.ident().UserByEmail(ctx, email)
-	if errors.Is(err, repo.ErrUserUnknown) {
+	if errors.Is(err, repo.ErrUserUnknown) || (err == nil && !user.IsActive) {
+		s.burnResetLookup(ctx)
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if !user.IsActive {
+	created, err := s.ident().LatestUnusedPasswordReset(ctx, user.ID)
+	if err != nil {
+		return err
+	}
+	if !created.IsZero() && s.clock.Now().Sub(created) < resetCoalesceWindow {
 		return nil
 	}
 	token, err := NewToken(32)
@@ -274,36 +334,40 @@ func (s *Service) RequestPasswordReset(ctx context.Context, email string) error 
 	}); err != nil {
 		return err
 	}
-	s.deliverReset(user, token)
+	s.enqueueResetMail(user, token, requestID(ctx))
 	s.audit(ctx, "", user.ID, user.Email, "password.reset.request", "ok", "password", "", "", "{}")
 	return nil
 }
 
-func (s *Service) deliverReset(user repo.User, token string) {
-	base := strings.TrimSpace(s.cfg.Notify.BaseURL)
-	if base == "" {
-		base = s.cfg.PublicURL
-	}
-	link := strings.TrimRight(base, "/") + "/reset-password?token=" + url.QueryEscape(token)
-	mailer := notify.NewMailer(s.cfg)
-	if !mailer.Configured() {
-		s.logResetLink(user.ID, link)
+func (s *Service) burnResetLookup(ctx context.Context) {
+	if s.pool == nil {
 		return
 	}
+	_, _ = s.ident().LatestUnusedPasswordReset(ctx, "00000000-0000-0000-0000-000000000000")
+}
+
+func (s *Service) enqueueResetMail(user repo.User, token, reqID string) {
+	mailer := notify.NewMailer(s.cfg)
+	if mailer == nil || !mailer.Configured() {
+		return
+	}
+	go s.sendResetMail(mailer, user, token, reqID)
+}
+
+func (s *Service) sendResetMail(mailer *notify.Mailer, user repo.User, token, reqID string) {
+	base := ""
+	if s.cfg != nil {
+		base = strings.TrimSpace(s.cfg.Notify.BaseURL)
+		if base == "" {
+			base = s.cfg.PublicURL
+		}
+	}
+	link := strings.TrimRight(base, "/") + "/reset-password?token=" + url.QueryEscape(token)
 	body := "Reset your quikticket password:\n\n" + link +
 		"\n\nThis link expires in one hour. If you did not ask for it, you can ignore this message.\n"
 	if err := mailer.Send(user.Email, "Reset your quikticket password", body); err != nil {
-		s.logger.Error("password reset mail", "err", err, "user_id", user.ID)
-		s.logResetLink(user.ID, link)
+		s.logger.Error("password reset mail", "err", err, "request_id", reqID)
 	}
-}
-
-func (s *Service) logResetLink(userID, link string) {
-	if s.cfg != nil && s.cfg.Env == "prod" {
-		s.logger.Debug("password reset link", "user_id", userID, "link", link)
-		return
-	}
-	s.logger.Info("password reset link (smtp unset)", "user_id", userID, "link", link)
 }
 
 // ConfirmPasswordReset consumes a reset token and sets a new password.
@@ -367,6 +431,9 @@ func (s *Service) EnrollMFA(ctx context.Context, userID, email string, proof ...
 	if s.cfg == nil || !s.cfg.Flags.MFA {
 		return "", "", ErrFeatureDisabled
 	}
+	if err := requireSelf(ctx, userID); err != nil {
+		return "", "", err
+	}
 
 	activeSecret, enabled, factorErr := s.ident().AuthFactor(ctx, userID)
 	if factorErr != nil && !errors.Is(factorErr, repo.ErrNoAuthFactor) {
@@ -377,7 +444,11 @@ func (s *Service) EnrollMFA(ctx context.Context, userID, email string, proof ...
 		if err != nil {
 			return "", "", err
 		}
-		if !validMFAReplacementProof(user.PasswordHash, activeSecret, proof, s.clock.Now()) {
+		plain, err := s.openTOTP(activeSecret)
+		if err != nil {
+			return "", "", err
+		}
+		if !validMFAReplacementProof(user.PasswordHash, plain, proof, s.clock.Now()) {
 			return "", "", ErrPasswordMismatch
 		}
 	}
@@ -386,7 +457,11 @@ func (s *Service) EnrollMFA(ctx context.Context, userID, email string, proof ...
 	if err != nil {
 		return "", "", err
 	}
-	if err := s.ident().UpsertAuthFactor(ctx, userID, secret); err != nil {
+	stored, err := s.sealTOTP(secret)
+	if err != nil {
+		return "", "", err
+	}
+	if err := s.ident().UpsertAuthFactor(ctx, userID, stored); err != nil {
 		return "", "", err
 	}
 	label := url.PathEscape("quikticket:" + email)
@@ -408,6 +483,9 @@ func (s *Service) ConfirmMFA(ctx context.Context, userID, code string) error {
 	if s.cfg == nil || !s.cfg.Flags.MFA {
 		return ErrFeatureDisabled
 	}
+	if err := requireSelf(ctx, userID); err != nil {
+		return err
+	}
 	secret, err := s.ident().PendingAuthFactor(ctx, userID)
 	if err != nil {
 		if errors.Is(err, repo.ErrNoAuthFactor) {
@@ -415,7 +493,11 @@ func (s *Service) ConfirmMFA(ctx context.Context, userID, code string) error {
 		}
 		return err
 	}
-	if !totpMatch(secret, code, s.clock.Now()) {
+	plain, err := s.openTOTP(secret)
+	if err != nil {
+		return err
+	}
+	if !totpMatch(plain, code, s.clock.Now()) {
 		return ErrMFACode
 	}
 	if err := s.ident().EnableAuthFactor(ctx, userID); err != nil {
@@ -430,6 +512,9 @@ func (s *Service) ConfirmMFA(ctx context.Context, userID, code string) error {
 func (s *Service) SetAvatarURL(ctx context.Context, userID, avatarURL string) error {
 	if s.cfg == nil || !s.cfg.Flags.Avatars {
 		return ErrFeatureDisabled
+	}
+	if err := requireSelf(ctx, userID); err != nil {
+		return err
 	}
 	if !strings.HasPrefix(avatarURL, "/avatars/") || strings.Contains(avatarURL, "..") {
 		return fmt.Errorf("%w: avatar", ErrProfileField)

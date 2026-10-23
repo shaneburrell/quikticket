@@ -3,6 +3,8 @@ package authn
 import (
 	"strings"
 	"testing"
+
+	"github.com/shaneburrell/quikticket/internal/config"
 )
 
 func TestHashAndVerifyPassword(t *testing.T) {
@@ -75,6 +77,26 @@ func TestTokensAreUniqueAndHashed(t *testing.T) {
 	}
 	if HashToken(t1) != h1 {
 		t.Error("HashToken must be deterministic")
+	}
+}
+
+func TestHashSessionTokenFollowsSecret(t *testing.T) {
+	const token = "session-cookie-value"
+	keyed := HashSessionToken(true, "secret-a", token)
+	rotated := HashSessionToken(true, "secret-b", token)
+	if keyed == rotated {
+		t.Fatal("rotating the session secret did not change the verifier")
+	}
+	if keyed == HashToken(token) {
+		t.Fatal("production verifier must be keyed")
+	}
+	dev := HashSessionToken(false, config.DevSessionSecret(), token)
+	if dev != HashToken(token) {
+		t.Fatal("the documented dev default must stay unkeyed outside production")
+	}
+	custom := HashSessionToken(false, "custom-local-secret", token)
+	if custom == HashToken(token) || custom == keyed {
+		t.Fatal("a non-default secret outside production must be keyed")
 	}
 }
 

@@ -72,15 +72,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, authn.ErrMFACode):
 		writeProblem(w, r, http.StatusUnauthorized, "mfa_invalid", "authenticator code did not match")
 		return
-	case errors.Is(err, authn.ErrInvalidCredentials):
-		// Identical response body for unknown user and wrong password.
+	case errors.Is(err, authn.ErrInvalidCredentials), errors.Is(err, repo.ErrLocked):
+		// Unknown accounts, wrong passwords, and locked accounts share one body.
+		// Lockout still happens in the service; the client is not told which case this is.
 		writeProblem(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid email or password")
 		return
 	case err != nil:
-		if strings.Contains(err.Error(), "try again after") {
-			writeProblem(w, r, http.StatusTooManyRequests, "locked", err.Error())
-			return
-		}
 		s.Logger.Error("login failed", "err", err, "email", in.Email)
 		writeProblem(w, r, http.StatusInternalServerError, "login_error", "login failed")
 		return
@@ -219,10 +216,9 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 
 // handleListTokens lists the tenant's API tokens without secrets.
 func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
-	actor, _ := tenant.FromContext(r.Context())
-	tokens, err := repo.NewIdentity(s.Pool).ListAPITokens(r.Context(), actor.TenantID)
+	tokens, err := s.Auth.ListTokens(r.Context())
 	if err != nil {
-		writeProblem(w, r, http.StatusBadGateway, "db_error", err.Error())
+		s.serverError(w, r, err)
 		return
 	}
 	type view struct {
@@ -255,7 +251,7 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, r, http.StatusNotFound, "token_not_found", "no active token with that id")
 			return
 		}
-		writeProblem(w, r, http.StatusBadGateway, "db_error", err.Error())
+		s.serverError(w, r, err)
 		return
 	}
 	if s.Audit != nil {
@@ -275,56 +271,36 @@ type inviteRequest struct {
 // handleInvite creates (or replaces) an invitation. Delivery is a later concern; the
 // link is returned so it can be pasted or emailed manually.
 func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
-	a, ok := authFrom(r.Context())
-	if !ok {
+	if _, ok := authFrom(r.Context()); !ok {
 		writeProblem(w, r, http.StatusUnauthorized, "unauthenticated", "sign in or provide an api token")
 		return
 	}
-	actor := a.Actor
 	var in inviteRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&in); err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "invalid_json", "expected {email, role}")
 		return
 	}
-	in.Email = authn.NormalizeEmail(in.Email)
-	if !strings.Contains(in.Email, "@") {
-		writeProblem(w, r, http.StatusBadRequest, "bad_email", "a valid email is required")
-		return
-	}
-	if in.Role == "" {
-		in.Role = tenant.RoleRequester
-	}
-	if !isKnownRole(in.Role) {
-		writeProblem(w, r, http.StatusBadRequest, "bad_role", "unknown role: "+in.Role)
-		return
-	}
-	// A manager holds user:invite but not admin's "*". Granting a role whose
-	// permissions are not covered by the inviter would let them accept the
-	// link themselves and escalate.
-	if !authn.CanGrantRole(a.Grant, in.Role) {
-		writeProblem(w, r, http.StatusForbidden, "role_not_grantable", "you cannot invite a role with permissions you do not hold")
-		return
-	}
-
-	secret, err := authn.NewToken(32)
+	res, err := s.Auth.CreateInvite(r.Context(), in.Email, in.Role)
 	if err != nil {
-		writeProblem(w, r, http.StatusInternalServerError, "token_error", "could not create invite")
-		return
-	}
-	expires := time.Now().UTC().Add(7 * 24 * time.Hour)
-	id, err := repo.NewIdentity(s.Pool).CreateInvite(r.Context(), actor.TenantID, in.Email, in.Role,
-		authn.HashToken(secret), actor.UserID, expires)
-	if err != nil {
-		writeProblem(w, r, http.StatusBadGateway, "db_error", err.Error())
+		switch {
+		case errors.Is(err, authn.ErrBadEmail):
+			writeProblem(w, r, http.StatusBadRequest, "bad_email", "a valid email is required")
+		case errors.Is(err, authn.ErrBadRole):
+			writeProblem(w, r, http.StatusBadRequest, "bad_role", err.Error())
+		case errors.Is(err, authn.ErrRoleNotGrantable):
+			writeProblem(w, r, http.StatusForbidden, "role_not_grantable", err.Error())
+		default:
+			s.serverError(w, r, err)
+		}
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"id":          id,
-		"email":       in.Email,
-		"role":        in.Role,
-		"invite_link": "/accept-invite?token=" + secret,
-		"token":       secret,
-		"expires_at":  expires,
+		"id":          res.ID,
+		"email":       res.Email,
+		"role":        res.Role,
+		"invite_link": "/accept-invite?token=" + res.Token,
+		"token":       res.Token,
+		"expires_at":  res.ExpiresAt,
 		"note":        "delivery by email lands with the notification engine (Day 4)",
 	})
 }
@@ -370,15 +346,6 @@ func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 		"role":          res.Actor.Role,
 		"csrf_token":    res.CSRFToken,
 	})
-}
-
-func isKnownRole(role string) bool {
-	for _, r := range authz.Roles() {
-		if r == role {
-			return true
-		}
-	}
-	return false
 }
 
 func clientInfo(r *http.Request) (ip, userAgent string) {

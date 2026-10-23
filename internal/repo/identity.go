@@ -542,6 +542,19 @@ func (r *Identity) InviteStatus(ctx context.Context, tenantID, email string) (st
 	return state, err
 }
 
+// SupersedePendingInvites expires still-open invitations for one tenant and
+// address so a replacement link is the only one that can be accepted.
+func (r *Identity) SupersedePendingInvites(ctx context.Context, tenantID, email string) error {
+	_, err := r.Q.Exec(ctx, `
+		UPDATE invites
+		SET expires_at = clock_timestamp()
+		WHERE tenant_id = $1
+		  AND lower(email::text) = lower($2::text)
+		  AND accepted_at IS NULL
+		  AND expires_at > clock_timestamp()`, tenantID, email)
+	return err
+}
+
 // CreateInvite stores a pending invitation and returns its id.
 func (r *Identity) CreateInvite(ctx context.Context, tenantID, email, role, tokenHash, invitedBy string, expiresAt time.Time) (string, error) {
 	var id string
@@ -739,6 +752,22 @@ func (r *Identity) RevokeOtherUserSessions(ctx context.Context, userID, keepID s
 	return tag.RowsAffected(), nil
 }
 
+// LatestUnusedPasswordReset returns when the newest still-open reset was
+// created. A zero time means there is nothing to coalesce with.
+func (r *Identity) LatestUnusedPasswordReset(ctx context.Context, userID string) (time.Time, error) {
+	var created time.Time
+	err := r.Q.QueryRow(ctx, `
+		SELECT created_at
+		FROM password_resets
+		WHERE user_id = $1 AND used_at IS NULL AND expires_at > clock_timestamp()
+		ORDER BY created_at DESC
+		LIMIT 1`, userID).Scan(&created)
+	if db.IsNotFound(err) {
+		return time.Time{}, nil
+	}
+	return created, err
+}
+
 // InsertPasswordReset stores a hashed reset token and retires any still-open
 // tokens for that user so only the latest link works.
 func (r *Identity) InsertPasswordReset(ctx context.Context, userID, tokenHash string, expires time.Time) error {
@@ -850,7 +879,8 @@ func (r *Identity) EnableAuthFactor(ctx context.Context, userID string) error {
 				WHEN left(secret, length($2)) = $2 THEN split_part(secret, ':', 3)
 				ELSE secret
 			END,
-			enabled = true
+			enabled = true,
+			last_step = 0
 		WHERE user_id = $1
 		  AND (NOT enabled OR left(secret, length($2)) = $2)`,
 		userID, stagedAuthFactorPrefix)
@@ -861,6 +891,20 @@ func (r *Identity) EnableAuthFactor(ctx context.Context, userID string) error {
 		return ErrNoAuthFactor
 	}
 	return nil
+}
+
+// ClaimTOTPStep records step as the newest accepted timestep for userID.
+// ok is false when step was already used or is older than the stored one, so
+// two API replicas cannot both accept the same code.
+func (r *Identity) ClaimTOTPStep(ctx context.Context, userID string, step int64) (bool, error) {
+	tag, err := r.Q.Exec(ctx, `
+		UPDATE auth_factors
+		SET last_step = $2
+		WHERE user_id = $1 AND last_step < $2`, userID, step)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 func authFactorPart(value string, part int) string {

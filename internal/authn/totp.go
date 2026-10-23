@@ -81,10 +81,9 @@ func totpMatchStep(secret, code string, now time.Time) (int64, bool) {
 }
 
 // totpReplayGuard remembers the newest TOTP step accepted per user so a code that
-// was already used (or observed) cannot be replayed inside its validity window.
-// It is process-local: with several API replicas an attacker's replay is only
-// blocked on the replica that saw the first use, which still closes the common
-// shoulder-surf / log-capture case; lockout counters cover brute force.
+// was already used cannot be replayed inside this process. The database column
+// auth_factors.last_step is the cross-replica authority; this map only avoids
+// a round trip after the same process has already accepted the step.
 type totpReplayGuard struct {
 	mu   sync.Mutex
 	last map[string]int64

@@ -126,6 +126,85 @@ func TestLoadProductionGuards(t *testing.T) {
 			t.Error("QUIK_COOKIE_SECURE=false should opt out")
 		}
 	})
+
+	t.Run("chart value production", func(t *testing.T) {
+		setenv(t, map[string]string{
+			"QUIK_ENV":            "production",
+			"QUIK_SESSION_SECRET": "a-real-secret-value-here",
+			"QUIK_PUBLIC_URL":     "https://qt.example.com",
+		})
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Env != "production" {
+			t.Errorf("Env = %q, want production", cfg.Env)
+		}
+		if !cfg.IsProduction() {
+			t.Error("IsProduction() should treat the chart value production as production")
+		}
+		if !cfg.Security.CookieSecure {
+			t.Error("CookieSecure should follow the https public URL")
+		}
+	})
+
+	t.Run("production rejects cookie secure false", func(t *testing.T) {
+		setenv(t, map[string]string{
+			"QUIK_ENV":            "production",
+			"QUIK_SESSION_SECRET": "a-real-secret-value-here",
+			"QUIK_PUBLIC_URL":     "https://qt.example.com",
+			"QUIK_COOKIE_SECURE":  "false",
+		})
+		if _, err := Load(); err == nil {
+			t.Fatal("expected error: production must not set QUIK_COOKIE_SECURE=false")
+		}
+	})
+
+	t.Run("production alias prod still guarded", func(t *testing.T) {
+		setenv(t, map[string]string{
+			"QUIK_ENV":            "prod",
+			"QUIK_SESSION_SECRET": "a-real-secret-value-here",
+			"QUIK_PUBLIC_URL":     "https://qt.example.com",
+			"QUIK_COOKIE_SECURE":  "false",
+		})
+		if _, err := Load(); err == nil {
+			t.Fatal("expected error: prod must not set QUIK_COOKIE_SECURE=false")
+		}
+	})
+
+	t.Run("staging requires https and a real session secret", func(t *testing.T) {
+		setenv(t, map[string]string{
+			"QUIK_ENV":        "staging",
+			"QUIK_PUBLIC_URL": "https://staging.example.com",
+		})
+		if _, err := Load(); err == nil {
+			t.Fatal("expected error: staging must set QUIK_SESSION_SECRET")
+		}
+		setenv(t, map[string]string{
+			"QUIK_ENV":            "staging",
+			"QUIK_SESSION_SECRET": "a-real-secret-value-here",
+			"QUIK_PUBLIC_URL":     "http://staging.example.com",
+		})
+		if _, err := Load(); err == nil {
+			t.Fatal("expected error: staging must use https")
+		}
+		setenv(t, map[string]string{
+			"QUIK_ENV":            "staging",
+			"QUIK_SESSION_SECRET": "a-real-secret-value-here",
+			"QUIK_PUBLIC_URL":     "https://staging.example.com",
+			"QUIK_COOKIE_SECURE":  "false",
+		})
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.IsProduction() {
+			t.Error("staging is not production")
+		}
+		if cfg.Security.CookieSecure {
+			t.Error("staging may still opt out of the secure cookie flag")
+		}
+	})
 }
 
 func TestLoadParsesListsAndDurations(t *testing.T) {

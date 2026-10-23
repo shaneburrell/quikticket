@@ -80,6 +80,9 @@ func TestProfilePasswordSessionsDB(t *testing.T) {
 		INSERT INTO memberships (tenant_id, user_id, role) VALUES ($1, $2, 'agent')`, tenantID, userID); err != nil {
 		t.Fatal(err)
 	}
+	ctx = tenant.WithActor(ctx, tenant.Actor{
+		UserID: userID, TenantID: tenantID, Role: tenant.RoleAgent, Via: "session", Email: email,
+	})
 
 	user, err := svc.UpdateProfile(ctx, userID, ProfileInput{
 		DisplayName: "Pat Example",
@@ -177,6 +180,35 @@ func TestProfilePasswordSessionsDB(t *testing.T) {
 	if err := svc.RequestPasswordReset(ctx, email); err != nil {
 		t.Fatal(err)
 	}
+	var hash1 string
+	if err := pool.QueryRow(ctx, `
+		SELECT token_hash FROM password_resets WHERE user_id = $1 AND used_at IS NULL`, userID).Scan(&hash1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RequestPasswordReset(ctx, email); err != nil {
+		t.Fatal(err)
+	}
+	var hash2 string
+	if err := pool.QueryRow(ctx, `
+		SELECT token_hash FROM password_resets WHERE user_id = $1 AND used_at IS NULL`, userID).Scan(&hash2); err != nil {
+		t.Fatal(err)
+	}
+	if hash1 != hash2 {
+		t.Fatal("repeat reset inside the coalesce window replaced the fresh link")
+	}
+	svc.WithClock(stubClock{t: now.Add(3 * time.Minute)})
+	if err := svc.RequestPasswordReset(ctx, email); err != nil {
+		t.Fatal(err)
+	}
+	var hash3 string
+	if err := pool.QueryRow(ctx, `
+		SELECT token_hash FROM password_resets WHERE user_id = $1 AND used_at IS NULL`, userID).Scan(&hash3); err != nil {
+		t.Fatal(err)
+	}
+	if hash3 == hash1 {
+		t.Fatal("reset after the coalesce window kept the old link")
+	}
+	svc.WithClock(stubClock{t: now})
 	raw := "reset-token-" + suffix
 	if err := repo.NewIdentity(pool).InsertPasswordReset(ctx, userID, HashToken(raw), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
@@ -204,6 +236,13 @@ func TestProfilePasswordSessionsDB(t *testing.T) {
 	}
 	if !strings.Contains(otpauth, secret) {
 		t.Fatalf("otpauth %q missing secret", otpauth)
+	}
+	var rawSecret string
+	if err := pool.QueryRow(ctx, `SELECT secret FROM auth_factors WHERE user_id = $1`, userID).Scan(&rawSecret); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rawSecret, secret) {
+		t.Fatalf("plaintext totp seed stored: %s", rawSecret)
 	}
 	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(secret)
 	if err != nil {
@@ -253,9 +292,10 @@ func TestProfilePasswordSessionsDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !enabled || active != secret {
-		t.Fatalf("active factor changed before confirmation: enabled=%v secret=%q", enabled, active)
+	if !enabled {
+		t.Fatal("active factor disabled before confirmation")
 	}
+	mustOpenFactor(t, cfg, active, secret)
 	if _, err := svc.Login(ctx, email, "replacement-password", slug, "127.0.0.1", "test", ""); !errors.Is(err, ErrMFARequired) {
 		t.Fatalf("replacement disabled login MFA: %v", err)
 	}
@@ -276,9 +316,10 @@ func TestProfilePasswordSessionsDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !enabled || active != replacement {
-		t.Fatalf("replacement was not promoted: enabled=%v secret=%q", enabled, active)
+	if !enabled {
+		t.Fatal("replacement was not enabled")
 	}
+	mustOpenFactor(t, cfg, active, replacement)
 	if code != replacementCode {
 		if _, err := svc.Login(ctx, email, "replacement-password", slug, "127.0.0.1", "test", code); !errors.Is(err, ErrMFACode) {
 			t.Fatalf("old code accepted after replacement: %v", err)
@@ -286,6 +327,10 @@ func TestProfilePasswordSessionsDB(t *testing.T) {
 	}
 	if _, err := svc.Login(ctx, email, "replacement-password", slug, "127.0.0.1", "test", replacementCode); err != nil {
 		t.Fatalf("replacement code rejected: %v", err)
+	}
+	svc.totpSeen.reset(userID)
+	if _, err := svc.Login(ctx, email, "replacement-password", slug, "127.0.0.1", "test", replacementCode); !errors.Is(err, ErrMFACode) {
+		t.Fatalf("replayed totp code across a fresh process guard: %v", err)
 	}
 	third, _, err := svc.EnrollMFA(ctx, userID, email, replacementCode)
 	if err != nil {
@@ -298,9 +343,10 @@ func TestProfilePasswordSessionsDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !enabled || active != replacement {
-		t.Fatalf("TOTP-proved replacement changed active factor early: enabled=%v secret=%q", enabled, active)
+	if !enabled {
+		t.Fatal("TOTP-proved replacement disabled the active factor")
 	}
+	mustOpenFactor(t, cfg, active, replacement)
 
 	cfg.Flags.MFA = false
 	if _, err := svc.Login(ctx, email, "replacement-password", slug, "127.0.0.1", "test", ""); err != nil {
@@ -341,6 +387,20 @@ func requireSessionValid(t *testing.T, ctx context.Context, pool *pgxpool.Pool, 
 	t.Helper()
 	if _, err := repo.NewIdentity(pool).SessionByToken(ctx, HashToken(token)); err != nil {
 		t.Fatalf("session token should remain valid: %v", err)
+	}
+}
+
+func mustOpenFactor(t *testing.T, cfg *config.Config, stored, want string) {
+	t.Helper()
+	if stored == want || strings.Contains(stored, want) {
+		t.Fatalf("totp seed stored in plaintext: %s", stored)
+	}
+	got, err := openTOTPSecret(cfg.SessionSecret, stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("opened factor = %q, want %q", got, want)
 	}
 }
 

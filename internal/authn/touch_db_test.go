@@ -81,7 +81,8 @@ func TestTouchCredentialThrottle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	actor := tenant.Actor{UserID: userID, TenantID: tenantID, Role: "agent", Email: "touch@example.test"}
+	actor := tenant.Actor{UserID: userID, TenantID: tenantID, Role: tenant.RoleAdmin, Email: "touch@example.test", Via: "token"}
+	ctx = tenant.WithActor(ctx, actor)
 	_, tokID, err := svc.MintToken(ctx, actor, "touch-probe", nil, nil)
 	if err != nil {
 		t.Fatal(err)

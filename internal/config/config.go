@@ -38,6 +38,9 @@ type Config struct {
 		AgentPassword     string
 		RequesterEmail    string
 		RequesterPassword string
+		// BreakGlass is QUIK_SEED_BREAK_GLASS. seed.Run still refuses the
+		// default bootstrap passwords when this is set.
+		BreakGlass bool
 	}
 	// MCP controls the Model Context Protocol endpoint.
 	MCP struct {
@@ -171,11 +174,8 @@ func Load() (*Config, error) {
 	if c.SessionSecret == "" {
 		c.SessionSecret = strOr(os.Getenv("QUIK_SESSION_SECRET"), devSessionSecret)
 	}
-	if c.Env == "prod" && c.SessionSecret == devSessionSecret {
-		return nil, fmt.Errorf("QUIK_SESSION_SECRET must be set in production")
-	}
-	if c.Env == "prod" && !strings.HasPrefix(c.PublicURL, "https://") {
-		return nil, fmt.Errorf("QUIK_PUBLIC_URL must be an https:// URL in production")
+	if err := c.validateReleaseTransport(); err != nil {
+		return nil, err
 	}
 
 	conns, err := intOr(os.Getenv("QUIK_DB_MAX_CONNS"), 20)
@@ -250,6 +250,7 @@ func Load() (*Config, error) {
 	c.Bootstrap.AgentPassword = strOr(os.Getenv("QUIK_BOOTSTRAP_AGENT_PASSWORD"), "ChangeMe!23")
 	c.Bootstrap.RequesterEmail = strings.ToLower(strOr(os.Getenv("QUIK_BOOTSTRAP_REQUESTER_EMAIL"), "requester@demo.local"))
 	c.Bootstrap.RequesterPassword = strOr(os.Getenv("QUIK_BOOTSTRAP_REQUESTER_PASSWORD"), "ChangeMe!23")
+	c.Bootstrap.BreakGlass = boolOr(os.Getenv("QUIK_SEED_BREAK_GLASS"), false)
 
 	c.MCP.Enabled = boolOr(os.Getenv("QUIK_MCP_ENABLED"), true)
 	c.MCP.RequireToken = boolOr(os.Getenv("QUIK_MCP_REQUIRE_TOKEN"), false)
@@ -288,8 +289,12 @@ func Load() (*Config, error) {
 
 	// Unset follows the public URL: an https site must not mint a session
 	// cookie the browser will also send on cleartext. QUIK_COOKIE_SECURE=false
-	// still opts out (local HTTP in front of a TLS URL).
-	c.Security.CookieSecure = boolOr(os.Getenv("QUIK_COOKIE_SECURE"), strings.HasPrefix(c.PublicURL, "https://"))
+	// still opts out (local HTTP in front of a TLS URL), except in production.
+	cookieSecureRaw := strings.TrimSpace(os.Getenv("QUIK_COOKIE_SECURE"))
+	c.Security.CookieSecure = boolOr(cookieSecureRaw, strings.HasPrefix(c.PublicURL, "https://"))
+	if err := c.validateProductionCookies(cookieSecureRaw); err != nil {
+		return nil, err
+	}
 	c.Flags.PasswordReset = boolOr(os.Getenv("QUIK_PASSWORD_RESET"), false)
 	c.Flags.OIDC = boolOr(os.Getenv("QUIK_OIDC_ENABLED"), false)
 	c.Flags.MFA = boolOr(os.Getenv("QUIK_MFA_ENABLED"), false)
@@ -332,8 +337,56 @@ func Load() (*Config, error) {
 	return c, nil
 }
 
-// devSessionSecret is a fixed development-only key. Production must supply its own.
+// devSessionSecret is a fixed development-only key. Production and staging must supply their own.
 const devSessionSecret = "dev-only-insecure-session-secret-change-me"
+
+// DevSessionSecret is the documented local default from .env.example.
+// Outside production, session verifiers stay unkeyed when this value is in use
+// so a stock compose stack does not invalidate its own cookies.
+func DevSessionSecret() string { return devSessionSecret }
+
+// IsProduction reports whether QUIK_ENV is the prod alias or the chart value "production".
+func (c *Config) IsProduction() bool {
+	if c == nil {
+		return false
+	}
+	switch c.Env {
+	case "prod", "production":
+		return true
+	default:
+		return false
+	}
+}
+
+// RequiresReleaseGuards reports whether the HTTPS and session-secret checks apply.
+// Staging is included so a pre-production namespace cannot boot with dev defaults.
+func (c *Config) RequiresReleaseGuards() bool {
+	return c.IsProduction() || (c != nil && c.Env == "staging")
+}
+
+func (c *Config) validateReleaseTransport() error {
+	if !c.RequiresReleaseGuards() {
+		return nil
+	}
+	if c.SessionSecret == devSessionSecret {
+		return fmt.Errorf("QUIK_SESSION_SECRET must be set when QUIK_ENV is %s", c.Env)
+	}
+	if !strings.HasPrefix(c.PublicURL, "https://") {
+		return fmt.Errorf("QUIK_PUBLIC_URL must be an https:// URL when QUIK_ENV is %s", c.Env)
+	}
+	return nil
+}
+
+func (c *Config) validateProductionCookies(cookieSecureRaw string) error {
+	if !c.IsProduction() || cookieSecureRaw == "" {
+		return nil
+	}
+	secure, err := strconv.ParseBool(cookieSecureRaw)
+	if err != nil || !secure {
+		return fmt.Errorf("QUIK_COOKIE_SECURE=false is not allowed when QUIK_ENV is %s", c.Env)
+	}
+	return nil
+}
 
 // LockoutMinutes is how long an identity stays locked after repeated bad passwords.
 func (c *Config) LockoutMinutes() int {
