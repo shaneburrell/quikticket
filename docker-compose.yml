@@ -50,7 +50,7 @@ x-common-env: &common-env
 
 services:
   db:
-    image: pgvector/pgvector:pg18
+    image: pgvector/pgvector:0.8.2-pg18
     shm_size: 128mb
     # Aggressive server-side TCP keepalives: worker leadership is a session-scoped
     # advisory lock, and a SIGKILLed worker can leave its backend looking alive

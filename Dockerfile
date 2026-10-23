@@ -1,5 +1,5 @@
 # --- build stage -----------------------------------------------------------------
-FROM golang:1.27.3-alpine AS build
+FROM golang:1.27.3-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c AS build
 
 RUN apk add --no-cache ca-certificates tzdata git
 
@@ -27,7 +27,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
 RUN mkdir -p /out/rootfs/var/lib/quikticket/attachments && chown -R 65532:65532 /out/rootfs/var
 
 # --- test stage ------------------------------------------------------------------
-FROM golang:1.27.3-alpine AS test
+FROM golang:1.27.3-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c AS test
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -35,7 +35,7 @@ COPY . .
 RUN go vet ./... && go test ./...
 
 # --- runtime stage ---------------------------------------------------------------
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:d62067879de890a1def9da0e7766b7d20810a5e5555cef8506b752437d7a3e88
 
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /usr/share/zoneinfo /usr/share/zoneinfo
