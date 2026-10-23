@@ -189,3 +189,47 @@ func TestLLMEnabledOnlyWhenConfigured(t *testing.T) {
 		t.Fatal("LLM should be enabled when base url and key are set")
 	}
 }
+
+func TestLoadStorageS3(t *testing.T) {
+	setenv(t, nil)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Storage.Driver != "local" {
+		t.Fatalf("driver = %q, want local", cfg.Storage.Driver)
+	}
+	if cfg.Storage.S3.UsePathStyle {
+		t.Fatal("path-style should default off so AWS virtual-hosted buckets work")
+	}
+	if cfg.Storage.S3.Prefix != "" {
+		t.Fatalf("prefix = %q, want empty", cfg.Storage.S3.Prefix)
+	}
+
+	setenv(t, map[string]string{
+		"QUIK_STORAGE_DRIVER": "s3",
+		"QUIK_S3_BUCKET":      "attachments",
+		"QUIK_S3_REGION":      "eu-central-1",
+		"QUIK_S3_ENDPOINT":    "http://minio:9000",
+		"QUIK_S3_PATH_STYLE":  "true",
+		"QUIK_S3_PREFIX":      "/pool/",
+		"QUIK_S3_ACCESS_KEY":  "quikticket",
+		"QUIK_S3_SECRET_KEY":  "quikticketsecret",
+	})
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Storage.Driver != "s3" || cfg.Storage.S3.Bucket != "attachments" {
+		t.Fatalf("driver=%s bucket=%s", cfg.Storage.Driver, cfg.Storage.S3.Bucket)
+	}
+	if cfg.Storage.S3.Region != "eu-central-1" || cfg.Storage.S3.Endpoint != "http://minio:9000" {
+		t.Fatalf("endpoint = %s %s", cfg.Storage.S3.Region, cfg.Storage.S3.Endpoint)
+	}
+	if !cfg.Storage.S3.UsePathStyle || cfg.Storage.S3.Prefix != "pool" {
+		t.Fatalf("path-style=%v prefix=%q", cfg.Storage.S3.UsePathStyle, cfg.Storage.S3.Prefix)
+	}
+	if cfg.Storage.S3.AccessKey != "quikticket" || cfg.Storage.S3.SecretKey != "quikticketsecret" {
+		t.Fatal("access key and secret were not loaded")
+	}
+}
