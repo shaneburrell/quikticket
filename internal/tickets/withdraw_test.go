@@ -46,8 +46,8 @@ func TestWithdrawScopeGates(t *testing.T) {
 	theirs := e.create(e.as("agent"), CreateInput{
 		Type: "service_request", Title: "agent's own request", Status: "awaiting_approval",
 	})
-	// Not the requester's ticket: denied, whoever they are.
-	if _, err := e.svc.Withdraw(e.as("requester"), theirs.Number, "not mine but hi"); !errors.As(err, new(authz.ErrDenied)) {
+	// A requester cannot see someone else's ticket, so the answer matches a miss.
+	if _, err := e.svc.Withdraw(e.as("requester"), theirs.Number, "not mine but hi"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("withdraw someone else's ticket: %v", err)
 	}
 	// A staff member with transition rights still cannot withdraw another
@@ -56,8 +56,9 @@ func TestWithdrawScopeGates(t *testing.T) {
 		t.Fatalf("admin withdrawing another's request: %v", err)
 	}
 	// Own ticket, but a status with live staff workflow: not withdrawable.
-	mine := e.create(e.as("requester"), CreateInput{
+	mine := e.create(e.as("agent"), CreateInput{
 		Type: "service_request", Title: "already in flight", Status: "in_progress",
+		RequesterID: e.users["requester"],
 	})
 	if _, err := e.svc.Withdraw(e.as("requester"), mine.Number, "too late"); !errors.Is(err, ErrTransition) {
 		t.Fatalf("withdraw in_progress ticket: %v", err)

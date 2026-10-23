@@ -49,7 +49,7 @@ func (s *Service) warnPass(ctx context.Context) error {
 			return r.EmitOutbox(ctx, timer.TenantID, timer.TicketID, "sla.warned", s.timerPayload(timer))
 		})
 		if err != nil {
-			s.logger.Error("sla warn pass", "timer", timer.ID, "err", err)
+			s.deferTimer(ctx, timer.TenantID, timer.ID, err)
 		}
 	}
 	return nil
@@ -66,12 +66,15 @@ func (s *Service) breachPass(ctx context.Context) error {
 	}
 	for _, t := range candidates {
 		timer := t
-		escGroup, escPriority, err := s.repo(ctx).PolicyWatch(ctx, timer.PolicyID)
-		if err != nil {
-			s.logger.Error("sla policy watch lookup", "policy", timer.PolicyName, "err", err)
+		if terminalCategory(timer.TicketState) {
+			continue
 		}
 		err = db.RunInTenantTx(ctx, s.pool, timer.TenantID, func(ctx context.Context, q db.Querier) error {
 			r := repo.NewSLA(q)
+			escGroup, escPriority, err := r.PolicyWatch(ctx, timer.PolicyID)
+			if err != nil {
+				return err
+			}
 			now := s.clock.Now()
 			if err := r.MarkTimerBreached(ctx, timer.ID, now); err != nil {
 				if errors.Is(err, repo.ErrSLATimerNotFound) {
@@ -97,10 +100,25 @@ func (s *Service) breachPass(ctx context.Context) error {
 			return r.EmitOutbox(ctx, timer.TenantID, timer.TicketID, "sla.breached", payload)
 		})
 		if err != nil {
-			s.logger.Error("sla breach pass", "timer", timer.ID, "err", err)
+			s.deferTimer(ctx, timer.TenantID, timer.ID, err)
 		}
 	}
 	return nil
+}
+
+// deferTimer pushes a poison timer out of the claim batch. A lost race
+// (ErrSLATimerNotFound) is not a failure. The backoff runs in its own
+// transaction because the attempt that failed already rolled back.
+func (s *Service) deferTimer(ctx context.Context, tenantID, timerID string, err error) {
+	if err == nil || errors.Is(err, repo.ErrSLATimerNotFound) {
+		return
+	}
+	s.logger.Error("sla timer", "timer", timerID, "err", err)
+	if derr := db.RunInTenantTx(ctx, s.pool, tenantID, func(ctx context.Context, q db.Querier) error {
+		return repo.NewSLA(q).DeferTimer(ctx, timerID)
+	}); derr != nil {
+		s.logger.Error("sla defer timer", "timer", timerID, "err", derr)
+	}
 }
 
 func (s *Service) timerPayload(t repo.SLATimerRow) []byte {
@@ -158,18 +176,10 @@ func (s *Service) Recalc(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	tickets := repo.NewTickets(db.QuerierFrom(ctx, s.pool))
 	n := 0
 	for _, id := range ids {
 		err := db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
-			r := repo.NewSLA(q)
-			if _, err := r.CancelTicketTimers(ctx, a.TenantID, id); err != nil {
-				return err
-			}
-			if err := r.DeleteCompletedTicketTimers(ctx, a.TenantID, id); err != nil {
-				return err
-			}
-			tkt, err := tickets.GetTicket(ctx, a.TenantID, id, "")
+			tkt, err := repo.NewTickets(q).GetTicket(ctx, a.TenantID, id, "")
 			if err != nil {
 				return err
 			}
@@ -206,30 +216,47 @@ func (s *Service) seedTimers(ctx context.Context, tkt repo.Ticket) error {
 		return err
 	}
 	r := s.repo(ctx)
+	now := s.clock.Now()
 	for _, kind := range []string{"first_response", "first_fix", "resolution"} {
 		m := targetFor(policy, kind)
 		if m == nil {
 			continue
 		}
 		target := mins2ms(*m)
-		due := cal.Advance(tkt.CreatedAt, target)
-		warn := cal.Advance(tkt.CreatedAt, target*int64(policy.WarnPercent)/100)
-		row := repo.SLATimerRow{
-			TenantID: a.TenantID, TicketID: tkt.ID, PolicyID: policy.ID, Kind: kind,
-			AnchorAt: tkt.CreatedAt, TargetMs: target, RemainingMs: target,
-			State: "running", DueAt: &due, WarnAt: &warn,
+		anchor := tkt.CreatedAt
+		state := "running"
+		remaining := target
+		var duePtr, warnPtr, pausedPtr, completedPtr *time.Time
+		if pausesFor(policy, tkt) {
+			state = "paused"
+			anchor = now
+			pausedAt := now
+			pausedPtr = &pausedAt
+		} else {
+			due := cal.Advance(anchor, target)
+			warn := cal.Advance(anchor, target*int64(policy.WarnPercent)/100)
+			duePtr, warnPtr = &due, &warn
 		}
 		if kind == "first_response" && tkt.FirstResponseAt != nil {
-			row.State = "completed"
-			row.CompletedAt = tkt.FirstResponseAt
-			row.RemainingMs = 0
-			row.DueAt = nil
-			row.WarnAt = nil
+			state = "completed"
+			completedPtr = tkt.FirstResponseAt
+			remaining = 0
+			duePtr, warnPtr, pausedPtr = nil, nil, nil
 		}
-		if _, err := r.InsertTimer(ctx, row); err != nil {
+		row := repo.SLATimerRow{
+			TenantID: a.TenantID, TicketID: tkt.ID, PolicyID: policy.ID, Kind: kind,
+			AnchorAt: anchor, TargetMs: target, RemainingMs: remaining,
+			State: state, DueAt: duePtr, WarnAt: warnPtr, PausedAt: pausedPtr,
+			CompletedAt: completedPtr,
+		}
+		id, err := r.InsertTimer(ctx, row)
+		if err != nil {
 			return err
 		}
-		if err := r.AddEvent(ctx, a.TenantID, tkt.ID, "", policy.Name, kind, "recalculated", nil); err != nil {
+		if id == "" {
+			continue // completed or breached history stays
+		}
+		if err := r.AddEvent(ctx, a.TenantID, tkt.ID, id, policy.Name, kind, "recalculated", nil); err != nil {
 			return err
 		}
 	}

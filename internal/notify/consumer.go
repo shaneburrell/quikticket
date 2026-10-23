@@ -149,7 +149,7 @@ func (c *Consumer) fanout(ctx context.Context, q db.Querier, ev repo.ClaimedEven
 		Link:      c.cfg.Notify.BaseURL + "/tickets/" + tkt.Number,
 	}
 
-	participants, err := tickets.ListParticipants(ctx, tkt.ID)
+	participants, err := tickets.ListParticipants(ctx, ev.TenantID, tkt.ID)
 	if err != nil {
 		return err
 	}

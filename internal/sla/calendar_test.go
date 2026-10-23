@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/shaneburrell/quikticket/internal/repo"
 )
 
 // utcCal is the plain 8x5 08:00–17:00 UTC calendar used by most cases.
@@ -192,5 +194,30 @@ func TestCalendarValidation(t *testing.T) {
 	}
 	if _, err := ParseCalendar("x", "UTC", nil, []Exception{{Day: "not-a-date"}}); err == nil {
 		t.Fatal("bad exception day must fail")
+	}
+	if _, err := ParseCalendar("x", "UTC", json.RawMessage(`{"mon":[{"start":"09:00","end":"17:00"}]}`), []Exception{{
+		Day: "2026-01-01", Kind: "work",
+	}}); err == nil {
+		t.Fatal("work exception without hours must fail")
+	}
+	bad, err := toExcs([]repo.CalendarDay{{
+		Day: "2026-01-01", Kind: "work", Hours: json.RawMessage(`{"mon":[{"start":"25:00","end":"26:00"}]}`),
+	}})
+	if err == nil || bad != nil {
+		t.Fatal("invalid exception hours must be rejected")
+	}
+}
+
+func TestEmptyCalendarIs24x7(t *testing.T) {
+	for _, raw := range []json.RawMessage{nil, json.RawMessage(`{}`), json.RawMessage(`null`)} {
+		c, err := ParseCalendar("empty", "America/New_York", raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Date(2026, 1, 4, 3, 0, 0, 0, c.Loc) // Sunday
+		got := c.Advance(start, 60*60*1000)
+		if !got.Equal(start.Add(time.Hour)) {
+			t.Fatalf("empty hours %s must be 24x7, got %v", raw, got)
+		}
 	}
 }

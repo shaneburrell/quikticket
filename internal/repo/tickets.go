@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/shaneburrell/quikticket/internal/db"
@@ -243,14 +244,22 @@ func (r *Tickets) GetTicket(ctx context.Context, tenantID, idOrNumber, viewer st
 	return r.GetTicketVisible(ctx, tenantID, idOrNumber, viewer, "")
 }
 
-// GetTicketVisible loads one ticket while independently enforcing own-only and
-// restricted-queue visibility. Keeping the two viewers separate matters for staff:
-// an agent may read every unrestricted queue without being allowed to inspect a
-// restricted queue owned by another group.
-func (r *Tickets) GetTicketVisible(ctx context.Context, tenantID, idOrNumber, ownOnlyViewer, restrictedViewer string) (Ticket, error) {
-	q := fmt.Sprintf(`SELECT %s %s WHERE t.tenant_id = $1 AND (t.id::text = $2 OR t.number = $2)`,
-		ticketColumns, ticketFrom)
-	args := []any{tenantID, idOrNumber}
+// ticketPred matches a ticket by primary key when ref is a UUID and by human
+// number otherwise. Comparing id::text OR number cannot use the primary key.
+func ticketPred(alias, ref string) (string, string) {
+	ref = strings.TrimSpace(ref)
+	idCol, numCol := "id", "number"
+	if alias != "" {
+		idCol = alias + ".id"
+		numCol = alias + ".number"
+	}
+	if _, err := uuid.Parse(ref); err == nil {
+		return idCol + " = $2::uuid", ref
+	}
+	return numCol + " = $2", ref
+}
+
+func appendVisibility(q string, args []any, ownOnlyViewer, restrictedViewer string) (string, []any) {
 	if ownOnlyViewer != "" {
 		args = append(args, ownOnlyViewer)
 		n := len(args)
@@ -268,6 +277,18 @@ func (r *Tickets) GetTicketVisible(ctx context.Context, tenantID, idOrNumber, ow
 		              WHERE q2.id = t.queue_id AND q2.tenant_id = t.tenant_id
 		                AND gm.user_id = $%d::uuid))`, n)
 	}
+	return q, args
+}
+
+// GetTicketVisible loads one ticket while independently enforcing own-only and
+// restricted-queue visibility. Keeping the two viewers separate matters for staff:
+// an agent may read every unrestricted queue without being allowed to inspect a
+// restricted queue owned by another group.
+func (r *Tickets) GetTicketVisible(ctx context.Context, tenantID, idOrNumber, ownOnlyViewer, restrictedViewer string) (Ticket, error) {
+	pred, ref := ticketPred("t", idOrNumber)
+	q := fmt.Sprintf(`SELECT %s %s WHERE t.tenant_id = $1 AND %s`, ticketColumns, ticketFrom, pred)
+	args := []any{tenantID, ref}
+	q, args = appendVisibility(q, args, ownOnlyViewer, restrictedViewer)
 	return r.scanTicket(r.Q.QueryRow(ctx, q, args...))
 }
 
@@ -280,12 +301,13 @@ func (r *Tickets) GetTicketVisible(ctx context.Context, tenantID, idOrNumber, ow
 // the wide shape returns zero rows and a normal race reads as "no such ticket".
 // Lock narrow, then re-read wide: the second statement sees the committed
 // version under read-committed, so the caller gets real state and a sane 422.
-func (r *Tickets) GetTicketForUpdate(ctx context.Context, tenantID, id string) (Ticket, error) {
+func (r *Tickets) GetTicketForUpdate(ctx context.Context, tenantID, id, ownOnlyViewer, restrictedViewer string) (Ticket, error) {
+	pred, ref := ticketPred("", id)
 	var locked string
 	err := r.Q.QueryRow(ctx, `
 		SELECT id FROM tickets
-		WHERE tenant_id = $1 AND (id::text = $2 OR number = $2)
-		FOR UPDATE`, tenantID, id).Scan(&locked)
+		WHERE tenant_id = $1 AND `+pred+`
+		FOR UPDATE`, tenantID, ref).Scan(&locked)
 	if err != nil {
 		// Without this map, every mutation on an unknown ref (transition,
 		// update, withdraw) surfaced the driver's ErrNoRows and the caller's
@@ -295,8 +317,18 @@ func (r *Tickets) GetTicketForUpdate(ctx context.Context, tenantID, id string) (
 		}
 		return Ticket{}, err
 	}
-	q := fmt.Sprintf(`SELECT %s %s WHERE t.tenant_id = $1 AND t.id = $2`, ticketColumns, ticketFrom)
-	return r.scanTicket(r.Q.QueryRow(ctx, q, tenantID, locked))
+	// Visibility is applied on the wide read, not the lock. The lock predicate
+	// stays on tickets alone so a concurrent status change cannot make FOR
+	// UPDATE re-check drop the row. A caller who cannot read the ticket gets
+	// the same not-found answer as GetTicketVisible.
+	q := fmt.Sprintf(`SELECT %s %s WHERE t.tenant_id = $1 AND t.id = $2::uuid`, ticketColumns, ticketFrom)
+	args := []any{tenantID, locked}
+	q, args = appendVisibility(q, args, ownOnlyViewer, restrictedViewer)
+	tkt, err := r.scanTicket(r.Q.QueryRow(ctx, q, args...))
+	if errors.Is(err, ErrTicketNotFound) {
+		return Ticket{}, ErrTicketNotFound
+	}
+	return tkt, err
 }
 
 // NextTicketNumber allocates the next human key for a type, e.g. INC-1042.
@@ -503,7 +535,7 @@ func (r *Tickets) commenterName(ctx context.Context, userID string) string {
 }
 
 // ListComments returns the conversation. internalOnly additionally reveals work notes.
-func (r *Tickets) ListComments(ctx context.Context, ticketID string, includeInternal bool, limit int) ([]Comment, error) {
+func (r *Tickets) ListComments(ctx context.Context, tenantID, ticketID string, includeInternal bool, limit int) ([]Comment, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -512,9 +544,9 @@ func (r *Tickets) ListComments(ctx context.Context, ticketID string, includeInte
 		       c.body, c.visibility, c.kind, c.edited_at, c.created_at
 		FROM ticket_comments c
 		LEFT JOIN users u ON u.id = c.author_id
-		WHERE c.ticket_id = $1 AND ($2 OR c.visibility = 'public')
+		WHERE c.tenant_id = $1 AND c.ticket_id = $2 AND ($3 OR c.visibility = 'public')
 		ORDER BY c.created_at, c.id
-		LIMIT $3`, ticketID, includeInternal, limit)
+		LIMIT $4`, tenantID, ticketID, includeInternal, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -545,7 +577,7 @@ func (r *Tickets) AddActivity(ctx context.Context, tenantID, ticketID, actorID, 
 }
 
 // ListActivities returns the timeline oldest-first.
-func (r *Tickets) ListActivities(ctx context.Context, ticketID string, limit int) ([]Activity, error) {
+func (r *Tickets) ListActivities(ctx context.Context, tenantID, ticketID string, limit int) ([]Activity, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -554,9 +586,9 @@ func (r *Tickets) ListActivities(ctx context.Context, ticketID string, limit int
 		       a.old_value, a.new_value, a.payload, a.created_at
 		FROM ticket_activities a
 		LEFT JOIN users u ON u.id = a.actor_id
-		WHERE a.ticket_id = $1
+		WHERE a.tenant_id = $1 AND a.ticket_id = $2
 		ORDER BY a.created_at, a.id
-		LIMIT $2`, ticketID, limit)
+		LIMIT $3`, tenantID, ticketID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -772,18 +804,18 @@ func (r *Tickets) AddLink(ctx context.Context, tenantID, sourceID, targetID, kin
 
 // removeLinkSQL compares id as text. A junk path value must be not-found,
 // matching attachments; casting $2::uuid raises 22P02 and the handler 500s.
-const removeLinkSQL = `DELETE FROM ticket_links WHERE tenant_id = $1 AND id::text = $2`
+const removeLinkSQL = `DELETE FROM ticket_links
+	WHERE tenant_id = $1 AND id::text = $2
+	RETURNING source_id::text, target_id::text, kind`
 
-// RemoveLink deletes one relationship.
-func (r *Tickets) RemoveLink(ctx context.Context, tenantID, linkID string) error {
-	tag, err := r.Q.Exec(ctx, removeLinkSQL, tenantID, linkID)
-	if err != nil {
-		return err
+// RemoveLink deletes one relationship and returns its ends so the caller can
+// write an outbox event in the same transaction.
+func (r *Tickets) RemoveLink(ctx context.Context, tenantID, linkID string) (sourceID, targetID, kind string, err error) {
+	err = r.Q.QueryRow(ctx, removeLinkSQL, tenantID, linkID).Scan(&sourceID, &targetID, &kind)
+	if db.IsNotFound(err) {
+		return "", "", "", ErrTicketNotFound
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrTicketNotFound
-	}
-	return nil
+	return sourceID, targetID, kind, err
 }
 
 // ListLinks returns both directions for a ticket, labelled from its point of
@@ -873,11 +905,12 @@ type Participant struct {
 }
 
 // ListParticipants returns who follows a ticket.
-func (r *Tickets) ListParticipants(ctx context.Context, ticketID string) ([]Participant, error) {
+func (r *Tickets) ListParticipants(ctx context.Context, tenantID, ticketID string) ([]Participant, error) {
 	rows, err := r.Q.Query(ctx, `
 		SELECT p.user_id::text, u.email, u.display_name, p.role
 		FROM ticket_participants p JOIN users u ON u.id = p.user_id
-		WHERE p.ticket_id = $1 ORDER BY p.role, u.display_name`, ticketID)
+		WHERE p.tenant_id = $1 AND p.ticket_id = $2
+		ORDER BY p.role, u.display_name`, tenantID, ticketID)
 	if err != nil {
 		return nil, err
 	}
@@ -912,10 +945,10 @@ func (r *Tickets) InsertAttachment(ctx context.Context, a Attachment, tenantID, 
 }
 
 // ListAttachments returns the files on a ticket.
-func (r *Tickets) ListAttachments(ctx context.Context, ticketID string) ([]Attachment, error) {
+func (r *Tickets) ListAttachments(ctx context.Context, tenantID, ticketID string) ([]Attachment, error) {
 	rows, err := r.Q.Query(ctx, `
 		SELECT id, ticket_id, file_name, content_type, size_bytes, sha256, storage_key, uploaded_by, created_at
-		FROM ticket_attachments WHERE ticket_id = $1 ORDER BY created_at`, ticketID)
+		FROM ticket_attachments WHERE tenant_id = $1 AND ticket_id = $2 ORDER BY created_at`, tenantID, ticketID)
 	if err != nil {
 		return nil, err
 	}
@@ -1184,12 +1217,14 @@ func (r *Tickets) SearchTickets(ctx context.Context, f TicketFilter) ([]Ticket, 
 		// websearch_to_tsquery tolerates junk input (stray quotes or operators) instead
 		// of erroring, which matters because this string comes straight from a browser.
 		// Internal work-note vectors are included only when the caller is staff.
-		vecExpr := `(t.search_vector || t.comment_vector)`
+		// OR the @@ predicates so each GIN index can be used. Concatenating the
+		// vectors does not match tickets_search_idx or the per-vector indexes.
+		n := len(an)
+		clause := fmt.Sprintf(`(t.search_vector @@ websearch_to_tsquery('simple', $%d) OR t.comment_vector @@ websearch_to_tsquery('simple', $%d))`, n, n)
 		if f.IncludeInternal {
-			vecExpr = `(t.search_vector || t.comment_vector || t.internal_comment_vector)`
+			clause = fmt.Sprintf(`(t.search_vector @@ websearch_to_tsquery('simple', $%d) OR t.comment_vector @@ websearch_to_tsquery('simple', $%d) OR t.internal_comment_vector @@ websearch_to_tsquery('simple', $%d))`, n, n, n)
 		}
-		wh = append(wh, fmt.Sprintf(
-			`%s @@ websearch_to_tsquery('simple', $%d)`, vecExpr, len(an)))
+		wh = append(wh, clause)
 	}
 
 	if f.CursorValue != "" && f.CursorID != "" {
@@ -1275,6 +1310,38 @@ func (r *Tickets) CountOpenFor(ctx context.Context, tenantID, userID string) (in
 	return n, err
 }
 
+// NextScheduledTicketIDs pages tickets that scheduled automations may still
+// touch (open, pending, resolved), in id order. afterID is the last id of the
+// previous page; empty starts at the beginning. The empty-cursor guard uses
+// CASE so Postgres does not cast ” to uuid.
+func (r *Tickets) NextScheduledTicketIDs(ctx context.Context, tenantID, afterID string, limit int) ([]string, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := r.Q.Query(ctx, `
+		SELECT tk.id::text
+		FROM tickets tk
+		JOIN ticket_statuses ts ON ts.ticket_type_id = tk.ticket_type_id AND ts.name = tk.status
+		WHERE tk.tenant_id = $1
+		  AND ts.category IN ('open', 'pending', 'resolved')
+		  AND CASE WHEN $2 = '' THEN true ELSE tk.id > $2::uuid END
+		ORDER BY tk.id
+		LIMIT $3`, tenantID, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // OutboxStats is a cheap peek for /api/v1/stats and the smoke test.
 func (r *Tickets) OutboxStats(ctx context.Context) (pending int64, lastType string, err error) {
 	if err = r.Q.QueryRow(ctx, `
@@ -1356,12 +1423,12 @@ func (r *Tickets) MergeTicketTransfers(ctx context.Context, tenantID, sourceID, 
 }
 
 // LatestCommentID returns the id of the newest comment on a ticket (or "" when none).
-func (r *Tickets) LatestCommentID(ctx context.Context, ticketID string, includeInternal bool) (string, error) {
+func (r *Tickets) LatestCommentID(ctx context.Context, tenantID, ticketID string, includeInternal bool) (string, error) {
 	var id string
 	err := r.Q.QueryRow(ctx, `
 		SELECT id::text FROM ticket_comments
-		WHERE ticket_id = $1::uuid AND ($2 OR visibility = 'public')
-		ORDER BY created_at DESC, id DESC LIMIT 1`, ticketID, includeInternal).Scan(&id)
+		WHERE tenant_id = $1 AND ticket_id = $2::uuid AND ($3 OR visibility = 'public')
+		ORDER BY created_at DESC, id DESC LIMIT 1`, tenantID, ticketID, includeInternal).Scan(&id)
 	if db.IsNotFound(err) {
 		return "", nil
 	}

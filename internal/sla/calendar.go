@@ -75,8 +75,24 @@ func ParseCalendar(name, tzname string, raw json.RawMessage, excs []Exception) (
 		return nil, fmt.Errorf("calendar %s: %w", name, err)
 	}
 	c := &Calendar{Name: name, Loc: loc, Excs: map[string]*Exception{}}
-	for i, key := range weekdayKeys {
-		c.Week[i] = hours[key] // nil allowed: that weekday is rest
+	empty := true
+	for _, key := range weekdayKeys {
+		if len(hours[key]) > 0 {
+			empty = false
+			break
+		}
+	}
+	if empty {
+		// No hours at all means 24x7 in the named timezone, matching the
+		// comment above. A map that names some weekdays stays a real schedule.
+		all := []interval{{0, 1440}}
+		for i := range c.Week {
+			c.Week[i] = all
+		}
+	} else {
+		for i, key := range weekdayKeys {
+			c.Week[i] = hours[key] // nil allowed: that weekday is rest
+		}
 	}
 	for i := range excs {
 		e := excs[i]
@@ -90,6 +106,9 @@ func ParseCalendar(name, tzname string, raw json.RawMessage, excs []Exception) (
 		if e.Kind != "off" && e.Kind != "work" {
 			return nil, fmt.Errorf("calendar %s: exception %s has bad kind %q", name, day, e.Kind)
 		}
+		if e.Kind == "work" && (e.Hours == nil || !dayHoursOpen(*e.Hours)) {
+			return nil, fmt.Errorf("calendar %s: exception %s needs working hours", name, day)
+		}
 		if e.Hours != nil {
 			if err := validateDayHours(*e.Hours); err != nil {
 				return nil, fmt.Errorf("calendar %s: exception %s: %w", name, day, err)
@@ -99,6 +118,15 @@ func ParseCalendar(name, tzname string, raw json.RawMessage, excs []Exception) (
 		c.Excs[day] = &copied
 	}
 	return c, nil
+}
+
+func dayHoursOpen(h DayHours) bool {
+	for _, spans := range h {
+		if len(spans) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func parseDayHours(raw json.RawMessage) (DayHours, error) {
