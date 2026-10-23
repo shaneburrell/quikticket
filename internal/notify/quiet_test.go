@@ -35,3 +35,17 @@ func TestQuietNextActiveCrossesDST(t *testing.T) {
 		t.Error("repeated 01:30 must be quiet")
 	}
 }
+
+func TestNextDigestInUsesTenantZone(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2026-01-15 12:30 UTC is 07:30 EST. The next 08:00 local is 13:00 UTC.
+	now := time.Date(2026, 1, 15, 12, 30, 0, 0, time.UTC)
+	got := NextDigestIn(now, 8, ny)
+	want := time.Date(2026, 1, 15, 13, 0, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Fatalf("NextDigestIn = %v, want %v", got, want)
+	}
+}

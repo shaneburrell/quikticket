@@ -137,6 +137,91 @@ func (r *EmailInRoutes) ListEmailIngestions(ctx context.Context, tenantID string
 	return out, rows.Err()
 }
 
+// MemberByEmail returns an active member of the tenant. An unknown address
+// yields empty id and a nil error — inbound mail must not treat that as a
+// store failure, and it must not create the user.
+func (r *EmailInRoutes) MemberByEmail(ctx context.Context, tenantID, email string) (id, role string, permissions []string, err error) {
+	err = r.Q.QueryRow(ctx, `
+		SELECT u.id::text, m.role, COALESCE(r.permissions, ARRAY[]::text[])
+		FROM users u
+		JOIN memberships m ON m.user_id = u.id AND m.tenant_id = $1 AND m.is_active
+		LEFT JOIN roles r ON r.tenant_id = m.tenant_id AND r.name = m.role
+		WHERE u.email = $2::citext AND u.is_active`, tenantID, email).Scan(&id, &role, &permissions)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", []string{}, nil
+	}
+	if err != nil {
+		return "", "", nil, err
+	}
+	if permissions == nil {
+		permissions = []string{}
+	}
+	return id, role, permissions, nil
+}
+
+// EnsureReplyToken returns the stable plus-address token for one recipient
+// on one ticket, creating it when this is the first outbound notice.
+func (r *EmailInRoutes) EnsureReplyToken(ctx context.Context, tenantID, ticketID, userID, token string) (string, error) {
+	var out string
+	err := r.Q.QueryRow(ctx, `
+		INSERT INTO ticket_reply_tokens (tenant_id, ticket_id, user_id, token)
+		VALUES ($1, $2::uuid, $3::uuid, $4)
+		ON CONFLICT (tenant_id, ticket_id, user_id) DO UPDATE
+		SET token = ticket_reply_tokens.token
+		RETURNING token`, tenantID, ticketID, userID, token).Scan(&out)
+	return out, err
+}
+
+// LookupReplyToken resolves a plus-address token to the user and ticket it
+// authorizes. ok is false when the token is unknown in this tenant.
+func (r *EmailInRoutes) LookupReplyToken(ctx context.Context, tenantID, token string) (ticketID, userID string, ok bool, err error) {
+	err = r.Q.QueryRow(ctx, `
+		SELECT ticket_id::text, user_id::text
+		FROM ticket_reply_tokens
+		WHERE tenant_id = $1 AND token = $2`, tenantID, token).Scan(&ticketID, &userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	return ticketID, userID, true, nil
+}
+
+// TicketIDByNumber resolves a ticket number inside the tenant. An unknown
+// number returns "" and a nil error.
+func (r *EmailInRoutes) TicketIDByNumber(ctx context.Context, tenantID, number string) (string, error) {
+	var id string
+	err := r.Q.QueryRow(ctx, `
+		SELECT id::text FROM tickets WHERE tenant_id = $1 AND number = $2`, tenantID, number).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+
+// FollowMerged walks merged_into_id and returns the furthest target. A ticket
+// that was not merged returns its own id. Cycles stop after eight hops.
+func (r *EmailInRoutes) FollowMerged(ctx context.Context, tenantID, ticketID string) (string, error) {
+	var id string
+	err := r.Q.QueryRow(ctx, `
+		WITH RECURSIVE walk AS (
+			SELECT id, merged_into_id, 0 AS n
+			FROM tickets
+			WHERE tenant_id = $1 AND id = $2::uuid
+			UNION ALL
+			SELECT t.id, t.merged_into_id, w.n + 1
+			FROM tickets t
+			JOIN walk w ON t.id = w.merged_into_id AND t.tenant_id = $1
+			WHERE w.merged_into_id IS NOT NULL AND w.n < 8
+		)
+		SELECT id::text FROM walk ORDER BY n DESC LIMIT 1`, tenantID, ticketID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ticketID, nil
+	}
+	return id, err
+}
+
 // LedgerResult records the outcome for a claimed message.
 func (r *EmailInRoutes) LedgerResult(ctx context.Context, id, status, ticketID, errMsg string) error {
 	_, err := r.Q.Exec(ctx, `

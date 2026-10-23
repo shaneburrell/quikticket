@@ -83,6 +83,11 @@ type Config struct {
 	LLM struct {
 		BaseURL, APIKey, Model, EmbedModel string
 		Enabled                            bool
+		// EmbedPerTick caps how many ticket and article vectors one tenant
+		// embeds on a single worker pass. RequestsPerHour caps provider
+		// calls (embed and triage) for that tenant.
+		EmbedPerTick    int
+		RequestsPerHour int
 	}
 	// SMTP sends notification email. With an empty host the worker records email
 	// deliveries as "skipped", which keeps local development honest without a server.
@@ -92,6 +97,12 @@ type Config struct {
 		Username string
 		Password string
 		From     string
+		// EHLOHost is the name announced in EHLO. Empty falls back to a
+		// non-localhost label; the string "localhost" is never sent.
+		EHLOHost string
+		// AllowPlaintext permits SMTP without STARTTLS. Honored only when
+		// Env is dev; Load records the flag and NewMailer applies the gate.
+		AllowPlaintext bool
 	}
 	// Notify shapes fan-out behaviour.
 	Notify struct {
@@ -116,12 +127,21 @@ type Config struct {
 		Enabled   bool
 		Host      string
 		Port      int
-		TLS       bool // implicit TLS (imaps); false tries STARTTLS when the server offers it
+		TLS       bool // implicit TLS (imaps)
+		StartTLS  bool // plain connect, then STARTTLS before LOGIN
 		User      string
 		Password  string
 		Mailbox   string
 		Tenant    string // tenant slug that receives the mail
 		PollEvery time.Duration
+		// AutoProvision creates password-less requesters for unknown senders.
+		// Default false: those messages are quarantined. When true, creations
+		// are capped at ProvisionPerHour for the tenant.
+		AutoProvision    bool
+		ProvisionPerHour int
+		// AuthservID, when set, is the Authentication-Results authserv-id
+		// that must appear before a dkim=pass or spf=pass result is trusted.
+		AuthservID string
 	}
 	// Auth tunes the session lifecycle.
 	Auth struct {
@@ -204,6 +224,8 @@ func Load() (*Config, error) {
 	c.SMTP.Username = os.Getenv("QUIK_SMTP_USERNAME")
 	c.SMTP.Password = os.Getenv("QUIK_SMTP_PASSWORD")
 	c.SMTP.From = strOr(os.Getenv("QUIK_SMTP_FROM"), "quikticket@localhost")
+	c.SMTP.EHLOHost = strings.TrimSpace(os.Getenv("QUIK_SMTP_EHLO_HOST"))
+	c.SMTP.AllowPlaintext = boolOr(os.Getenv("QUIK_SMTP_ALLOW_PLAINTEXT"), false)
 	c.Notify.BaseURL = strings.TrimRight(strOr(os.Getenv("QUIK_NOTIFY_BASE_URL"), c.PublicURL), "/")
 	c.Notify.DigestHour = 8
 	if n, err := strconv.Atoi(os.Getenv("QUIK_NOTIFY_DIGEST_HOUR")); err == nil && n >= 0 && n < 24 {
@@ -224,6 +246,17 @@ func Load() (*Config, error) {
 	}
 	c.EmailIn.Port = port
 	c.EmailIn.TLS = boolOr(os.Getenv("QUIK_EMAILIN_TLS"), true)
+	c.EmailIn.StartTLS = boolOr(os.Getenv("QUIK_EMAILIN_STARTTLS"), false)
+	c.EmailIn.AutoProvision = boolOr(os.Getenv("QUIK_EMAILIN_AUTO_PROVISION"), false)
+	provPerHour, err := intOr(os.Getenv("QUIK_EMAILIN_PROVISION_PER_HOUR"), 5)
+	if err != nil {
+		return nil, fmt.Errorf("QUIK_EMAILIN_PROVISION_PER_HOUR: %w", err)
+	}
+	if provPerHour < 0 {
+		provPerHour = 0
+	}
+	c.EmailIn.ProvisionPerHour = provPerHour
+	c.EmailIn.AuthservID = strings.TrimSpace(os.Getenv("QUIK_EMAILIN_AUTHSERV_ID"))
 	c.EmailIn.User = os.Getenv("QUIK_EMAILIN_USER")
 	c.EmailIn.Password = os.Getenv("QUIK_EMAILIN_PASSWORD")
 	c.EmailIn.Mailbox = strOr(os.Getenv("QUIK_EMAILIN_MAILBOX"), "INBOX")
@@ -328,6 +361,22 @@ func Load() (*Config, error) {
 	c.LLM.Model = strOr(os.Getenv("QUIK_LLM_MODEL"), "gpt-5-mini")
 	c.LLM.EmbedModel = strOr(os.Getenv("QUIK_LLM_EMBED_MODEL"), "text-embedding-3-small")
 	c.LLM.Enabled = c.LLM.BaseURL != "" && c.LLM.APIKey != ""
+	embedTick, err := intOr(os.Getenv("QUIK_AI_EMBED_PER_TICK"), 40)
+	if err != nil {
+		return nil, fmt.Errorf("QUIK_AI_EMBED_PER_TICK: %w", err)
+	}
+	if embedTick < 1 {
+		embedTick = 40
+	}
+	c.LLM.EmbedPerTick = embedTick
+	aiPerHour, err := intOr(os.Getenv("QUIK_AI_REQUESTS_PER_HOUR"), 240)
+	if err != nil {
+		return nil, fmt.Errorf("QUIK_AI_REQUESTS_PER_HOUR: %w", err)
+	}
+	if aiPerHour < 1 {
+		aiPerHour = 240
+	}
+	c.LLM.RequestsPerHour = aiPerHour
 
 	return c, nil
 }

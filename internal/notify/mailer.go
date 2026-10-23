@@ -3,16 +3,20 @@ package notify
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/smtp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/shaneburrell/quikticket/internal/config"
 	"github.com/shaneburrell/quikticket/internal/repo"
@@ -26,19 +30,40 @@ import (
 // worker goroutine that owns leadership.
 type Mailer struct {
 	host, port, user, pass, from string
+	ehlo                         string
+	allowPlain                   bool
 	timeout                      time.Duration
 }
 
 // NewMailer reads SMTP settings from config.
 func NewMailer(cfg *config.Config) *Mailer {
 	return &Mailer{
-		host:    cfg.SMTP.Host,
-		port:    fmt.Sprint(cfg.SMTP.Port),
-		user:    cfg.SMTP.Username,
-		pass:    cfg.SMTP.Password,
-		from:    cfg.SMTP.From,
-		timeout: webhookTimeout,
+		host:       cfg.SMTP.Host,
+		port:       fmt.Sprint(cfg.SMTP.Port),
+		user:       cfg.SMTP.Username,
+		pass:       cfg.SMTP.Password,
+		from:       cfg.SMTP.From,
+		ehlo:       cfg.SMTP.EHLOHost,
+		allowPlain: cfg.Env == "dev" && cfg.SMTP.AllowPlaintext,
+		timeout:    webhookTimeout,
 	}
+}
+
+// ehloName is the EHLO argument. A configured hostname wins. The literal
+// "localhost" is never announced, including when the configured value is that
+// string or the From domain is localhost.
+func (m *Mailer) ehloName() string {
+	h := strings.TrimSpace(m.ehlo)
+	if h != "" && !strings.EqualFold(h, "localhost") && rejectCRLF(h) == nil {
+		return h
+	}
+	if at := strings.LastIndexByte(m.from, '@'); at >= 0 && at+1 < len(m.from) {
+		d := strings.Trim(m.from[at+1:], " >")
+		if d != "" && !strings.EqualFold(d, "localhost") && rejectCRLF(d) == nil {
+			return d
+		}
+	}
+	return "quikticket"
 }
 
 func (m *Mailer) attemptBudget() time.Duration {
@@ -118,9 +143,9 @@ func (m *Mailer) dial(addr string, implicitTLS bool) (net.Conn, error) {
 	return conn, nil
 }
 
-// sendSTARTTLS is the port-587 path: plain SMTP, then STARTTLS when the
-// server advertises it. A server that does not advertise STARTTLS stays
-// plaintext, matching net/smtp.SendMail.
+// sendSTARTTLS is the port-587 path. The message is sent only after STARTTLS.
+// A server that does not advertise STARTTLS is refused, unless the dev-only
+// plaintext flag was set on the mailer.
 func (m *Mailer) sendSTARTTLS(addr, target, msg string) error {
 	conn, err := m.dial(addr, false)
 	if err != nil {
@@ -147,14 +172,17 @@ func (m *Mailer) sendImplicitTLS(addr, target, msg string) error {
 
 func (m *Mailer) deliver(client *smtp.Client, target, msg string, startTLS bool) error {
 	defer client.Close()
-	if err := client.Hello("localhost"); err != nil {
+	if err := client.Hello(m.ehloName()); err != nil {
 		return err
 	}
 	if startTLS {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(&tls.Config{ServerName: m.host}); err != nil {
-				return err
+		ok, _ := client.Extension("STARTTLS")
+		if !ok {
+			if !m.allowPlain {
+				return errors.New("smtp: STARTTLS not advertised; refusing cleartext")
 			}
+		} else if err := client.StartTLS(&tls.Config{ServerName: m.host, MinVersion: tls.VersionTLS12}); err != nil {
+			return err
 		}
 	}
 	if m.user != "" {
@@ -206,12 +234,15 @@ func buildMessage(from, to, subject, body string, opt ...OutboundOptions) string
 	if len(opt) > 0 {
 		o = opt[0]
 	}
-	subject = strings.NewReplacer("\r", " ", "\n", " ").Replace(subject)
+	subject = encodeSubject(subject)
+	if o.MessageID == "" || rejectCRLF(o.MessageID) != nil {
+		o.MessageID = randomMessageID(from)
+	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "From: %s\r\nTo: %s\r\nSubject: %s\r\n", from, to, subject)
-	if o.MessageID != "" && rejectCRLF(o.MessageID) == nil {
-		fmt.Fprintf(&sb, "Message-ID: %s\r\n", o.MessageID)
-	}
+	fmt.Fprintf(&sb, "Date: %s\r\n", time.Now().UTC().Format(time.RFC1123Z))
+	fmt.Fprintf(&sb, "Message-ID: %s\r\n", o.MessageID)
+	sb.WriteString("MIME-Version: 1.0\r\n")
 	if o.InReplyTo != "" && rejectCRLF(o.InReplyTo) == nil {
 		fmt.Fprintf(&sb, "In-Reply-To: %s\r\n", o.InReplyTo)
 	}
@@ -221,6 +252,9 @@ func buildMessage(from, to, subject, body string, opt ...OutboundOptions) string
 	if o.ReplyTo != "" && rejectCRLF(o.ReplyTo) == nil {
 		fmt.Fprintf(&sb, "Reply-To: %s\r\n", o.ReplyTo)
 	}
+	if to != "" && strings.Contains(to, "@") && rejectCRLF(to) == nil {
+		fmt.Fprintf(&sb, "List-Unsubscribe: <mailto:%s>\r\n", to)
+	}
 	// RFC 3834 citizenship: these are automated notices, and receivers'
 	// vacation responders must not bounce them back into our inbound gate.
 	sb.WriteString("Auto-Submitted: auto-replied\r\nPrecedence: bulk\r\nX-Auto-Response-Suppress: All\r\n")
@@ -228,6 +262,65 @@ func buildMessage(from, to, subject, body string, opt ...OutboundOptions) string
 	sb.WriteString(body)
 	sb.WriteString("\r\n-- \r\nsent by quikticket\r\n")
 	return sb.String()
+}
+
+func encodeSubject(subject string) string {
+	subject = strings.NewReplacer("\r", " ", "\n", " ").Replace(subject)
+	if subject == "" || isASCII(subject) {
+		return subject
+	}
+	return mime.BEncoding.Encode("utf-8", subject)
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func randomMessageID(from string) string {
+	domain := "quikticket.local"
+	if at := strings.LastIndexByte(from, '@'); at >= 0 && at+1 < len(from) {
+		d := strings.Trim(from[at+1:], " >")
+		if d != "" && !strings.EqualFold(d, "localhost") && rejectCRLF(d) == nil {
+			domain = d
+		}
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("<qt-%d@%s>", time.Now().UnixNano(), domain)
+	}
+	return fmt.Sprintf("<qt-%s@%s>", hex.EncodeToString(b[:]), domain)
+}
+
+// PlusAddress builds local+token@domain from an SMTP From address so a
+// reply lands in the same mailbox and carries the reply token.
+func PlusAddress(from, token string) string {
+	token = strings.ToLower(strings.TrimSpace(token))
+	if token == "" || rejectCRLF(token) != nil || rejectCRLF(from) != nil {
+		return ""
+	}
+	addr := strings.TrimSpace(from)
+	display := ""
+	if parsed, err := mail.ParseAddress(addr); err == nil && parsed.Address != "" {
+		addr = parsed.Address
+		display = parsed.Name
+	}
+	local, domain, ok := strings.Cut(addr, "@")
+	if !ok || local == "" || domain == "" {
+		return ""
+	}
+	if i := strings.IndexByte(local, '+'); i >= 0 {
+		local = local[:i]
+	}
+	out := local + "+" + token + "@" + domain
+	if display != "" {
+		return (&mail.Address{Name: display, Address: out}).String()
+	}
+	return out
 }
 
 // WebhookSender POSTs deliveries with an HMAC signature so receivers can verify
@@ -255,6 +348,7 @@ func (ws *WebhookSender) Post(ctx context.Context, w repo.WebhookDelivery) (int,
 	req.Header.Set("X-Quik-Event", w.EventType)
 	if w.ID != "" {
 		req.Header.Set("X-Quik-Delivery", w.ID)
+		req.Header.Set("Idempotency-Key", w.ID)
 	}
 	if w.Secret != "" {
 		mac := hmac.New(sha256.New, []byte(w.Secret))

@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -12,6 +13,10 @@ import (
 	"net/mail"
 	"regexp"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/htmlindex"
+	"golang.org/x/text/transform"
 )
 
 // InboundAttachment is a decoded file attachment extracted from a multipart
@@ -36,6 +41,10 @@ type Inbound struct {
 	TicketRef   string
 	Attachments []InboundAttachment
 	IsHTML      bool
+	// AuthResults is the raw Authentication-Results header (all instances).
+	// ReplyToken is the plus-address or X-Quik-Reply-Token credential.
+	AuthResults string
+	ReplyToken  string
 	// IsAutoReply marks traffic that smells automatic (RFC 3834 heuristics):
 	// vacation notices and out-of-office robots feeding an intake that itself
 	// sends notifications would otherwise ping-pong until someone's mailbox
@@ -47,9 +56,22 @@ type Inbound struct {
 // mailbox gets those daily — a gateway may file it with placeholders) from
 // "this is not mail at all". Errors.Is callers depend on these identities.
 var (
-	ErrNoSubject = errors.New("notify: inbound email has no subject")
-	ErrNoBody    = errors.New("notify: inbound email has no readable body")
+	ErrNoSubject   = errors.New("notify: inbound email has no subject")
+	ErrNoBody      = errors.New("notify: inbound email has no readable body")
+	ErrInvalidUTF8 = errors.New("notify: inbound email is not valid UTF-8")
+	ErrMIMELimit   = errors.New("notify: inbound email exceeds MIME limits")
 )
+
+const (
+	maxMIMEDepth = 8
+	maxMIMEParts = 32
+	maxPartBytes = 2 << 20
+)
+
+type mimeState struct {
+	depth int
+	parts int
+}
 
 // ParseInbound turns raw RFC-822 bytes into an Inbound. The parse test is the
 // acceptance gate for "email creates tickets": subject becomes the title, the
@@ -91,16 +113,18 @@ func ParseInbound(raw []byte) (Inbound, error) {
 		in.Subject = strings.TrimSpace(msg.Header.Get("Subject"))
 	}
 	in.TicketRef = extractTicketRef(in.Subject, in.InReplyTo, in.References)
+	in.AuthResults = strings.Join(msg.Header["Authentication-Results"], " ")
+	in.ReplyToken = extractReplyToken(msg.Header)
 
 	body, htmlPart, atts, err := extractBodyAndAttachments(msg)
 	if err != nil {
 		return in, err
 	}
 	in.Body, in.IsHTML, in.Attachments = stripQuotedReply(body), htmlPart != "", atts
-	if len(in.Body) > 64*1024 {
-		in.Body = in.Body[:64*1024] // a mail bomb must not become a ticket-sized problem
+	in.Body = truncateBytes(strings.TrimSpace(in.Body), 64*1024)
+	if !utf8.ValidString(in.Subject) || !utf8.ValidString(in.Body) {
+		return in, ErrInvalidUTF8
 	}
-	in.Body = strings.TrimSpace(in.Body)
 	// Both checks come after extraction so the returned Inbound carries
 	// everything that was readable, whichever rule rejects the whole.
 	if in.Subject == "" {
@@ -144,13 +168,25 @@ func extractBody(msg *mail.Message) (plain, htmlBody string, err error) {
 }
 
 func extractBodyAndAttachments(msg *mail.Message) (plain, htmlBody string, atts []InboundAttachment, err error) {
+	return walkMIME(msg, &mimeState{})
+}
+
+func walkMIME(msg *mail.Message, st *mimeState) (plain, htmlBody string, atts []InboundAttachment, err error) {
+	if st.depth > maxMIMEDepth {
+		return "", "", nil, ErrMIMELimit
+	}
 	ct := msg.Header.Get("Content-Type")
-	mtype, params, err := mime.ParseMediaType(ct)
-	if err != nil {
-		mtype, params = "text/plain", nil
+	mtype, params, perr := mime.ParseMediaType(ct)
+	if perr != nil {
+		mtype, params = "text/plain", map[string]string{}
 	}
 	switch {
 	case strings.HasPrefix(mtype, "multipart/"):
+		st.depth++
+		defer func() { st.depth-- }()
+		if st.depth > maxMIMEDepth {
+			return "", "", nil, ErrMIMELimit
+		}
 		mr := multipart.NewReader(msg.Body, params["boundary"])
 		for {
 			p, err := mr.NextPart()
@@ -160,13 +196,23 @@ func extractBodyAndAttachments(msg *mail.Message) (plain, htmlBody string, atts 
 			if err != nil {
 				return "", "", nil, err
 			}
-			data, err := io.ReadAll(io.LimitReader(p, 10<<20))
+			st.parts++
+			if st.parts > maxMIMEParts {
+				return "", "", nil, ErrMIMELimit
+			}
+			data, err := readAtMost(p, maxPartBytes)
 			if err != nil {
 				return "", "", nil, err
 			}
 			pct := p.Header.Get("Content-Type")
 			pmt, pparams, _ := mime.ParseMediaType(pct)
+			if pparams == nil {
+				pparams = map[string]string{}
+			}
 			disp, dparams, _ := mime.ParseMediaType(p.Header.Get("Content-Disposition"))
+			if dparams == nil {
+				dparams = map[string]string{}
+			}
 			fname := strings.TrimSpace(dparams["filename"])
 			if fname == "" {
 				fname = strings.TrimSpace(pparams["name"])
@@ -182,16 +228,17 @@ func extractBodyAndAttachments(msg *mail.Message) (plain, htmlBody string, atts 
 				if err != nil {
 					continue
 				}
-				nplain, nhtml, natts, err := extractBodyAndAttachments(nested)
-				if err == nil {
-					if plain == "" {
-						plain = nplain
-					}
-					if htmlBody == "" {
-						htmlBody = nhtml
-					}
-					atts = append(atts, natts...)
+				nplain, nhtml, natts, err := walkMIME(nested, st)
+				if err != nil {
+					return "", "", nil, err
 				}
+				if plain == "" {
+					plain = nplain
+				}
+				if htmlBody == "" {
+					htmlBody = nhtml
+				}
+				atts = append(atts, natts...)
 			case isAttachment:
 				rawBytes := decodeCTEBytes(p, data)
 				if len(rawBytes) > 0 && len(atts) < 10 {
@@ -208,9 +255,17 @@ func extractBodyAndAttachments(msg *mail.Message) (plain, htmlBody string, atts 
 					})
 				}
 			case strings.HasPrefix(pmt, "text/plain") && plain == "":
-				plain = decodeCTE(p, data)
+				text, err := decodeText(p.Header.Get("Content-Transfer-Encoding"), pparams["charset"], data)
+				if err != nil {
+					return "", "", nil, err
+				}
+				plain = text
 			case strings.HasPrefix(pmt, "text/html") && htmlBody == "":
-				htmlBody = decodeCTE(p, data)
+				text, err := decodeText(p.Header.Get("Content-Transfer-Encoding"), pparams["charset"], data)
+				if err != nil {
+					return "", "", nil, err
+				}
+				htmlBody = text
 			}
 		}
 		if plain != "" {
@@ -221,19 +276,38 @@ func extractBodyAndAttachments(msg *mail.Message) (plain, htmlBody string, atts 
 		}
 		return "", "", atts, nil
 	case strings.HasPrefix(mtype, "text/html"):
-		data, err := io.ReadAll(msg.Body)
+		data, err := readAtMost(msg.Body, maxPartBytes)
 		if err != nil {
 			return "", "", nil, err
 		}
-		h := string(data)
+		h, err := decodeText(msg.Header.Get("Content-Transfer-Encoding"), params["charset"], data)
+		if err != nil {
+			return "", "", nil, err
+		}
 		return stripHTML(h), h, nil, nil
 	default:
-		data, err := io.ReadAll(msg.Body)
+		data, err := readAtMost(msg.Body, maxPartBytes)
 		if err != nil {
 			return "", "", nil, err
 		}
-		return string(data), "", nil, nil
+		text, err := decodeText(msg.Header.Get("Content-Transfer-Encoding"), params["charset"], data)
+		if err != nil {
+			return "", "", nil, err
+		}
+		return text, "", nil, nil
 	}
+}
+
+func readAtMost(r io.Reader, max int) ([]byte, error) {
+	var buf bytes.Buffer
+	n, err := io.Copy(&buf, io.LimitReader(r, int64(max)+1))
+	if err != nil {
+		return nil, err
+	}
+	if n > int64(max) {
+		return nil, ErrMIMELimit
+	}
+	return buf.Bytes(), nil
 }
 
 func decodeCTEBytes(p *multipart.Part, data []byte) []byte {
@@ -256,20 +330,118 @@ func decodeCTEBytes(p *multipart.Part, data []byte) []byte {
 	return data
 }
 
-func decodeCTE(p *multipart.Part, data []byte) string {
-	switch strings.ToLower(p.Header.Get("Content-Transfer-Encoding")) {
+func decodeText(cte, charsetName string, data []byte) (string, error) {
+	raw := data
+	switch strings.ToLower(strings.TrimSpace(cte)) {
 	case "base64":
-		if dec, err := base64.StdEncoding.DecodeString(string(data)); err == nil {
-			return string(dec)
+		cleaned := strings.Map(func(r rune) rune {
+			if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
+				return -1
+			}
+			return r
+		}, string(data))
+		if dec, err := base64.StdEncoding.DecodeString(cleaned); err == nil {
+			raw = dec
 		}
 	case "quoted-printable":
-		var sb strings.Builder
-		if _, err := io.Copy(&sb, quotedprintable.NewReader(strings.NewReader(string(data)))); err == nil {
-			return sb.String()
+		if dec, err := io.ReadAll(quotedprintable.NewReader(bytes.NewReader(data))); err == nil {
+			raw = dec
 		}
 	}
-	return string(data)
+	text, err := decodeCharset(raw, charsetName)
+	if err != nil {
+		return "", err
+	}
+	if !utf8.ValidString(text) {
+		return "", ErrInvalidUTF8
+	}
+	return text, nil
 }
+
+func decodeCharset(data []byte, charsetName string) (string, error) {
+	cs := strings.ToLower(strings.TrimSpace(charsetName))
+	switch cs {
+	case "", "utf-8", "utf8", "us-ascii", "ascii":
+		return string(data), nil
+	}
+	enc, err := htmlindex.Get(cs)
+	if err != nil {
+		if utf8.Valid(data) {
+			return string(data), nil
+		}
+		return "", ErrInvalidUTF8
+	}
+	decoded, err := io.ReadAll(transform.NewReader(bytes.NewReader(data), enc.NewDecoder()))
+	if err != nil {
+		return "", ErrInvalidUTF8
+	}
+	return string(decoded), nil
+}
+
+// truncateBytes cuts s to at most max bytes without splitting a rune.
+func truncateBytes(s string, max int) string {
+	if max < 0 || len(s) <= max {
+		return s
+	}
+	s = s[:max]
+	for len(s) > 0 && !utf8.ValidString(s) {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+// TruncateRunes cuts s to at most max runes.
+func TruncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	i := 0
+	for n := 0; n < max && i < len(s); n++ {
+		_, size := utf8.DecodeRuneInString(s[i:])
+		if size <= 0 {
+			break
+		}
+		i += size
+	}
+	return s[:i]
+}
+
+var plusTokenRe = regexp.MustCompile(`(?i)\+([a-f0-9]{32})@`)
+
+func extractReplyToken(h mail.Header) string {
+	if v := strings.TrimSpace(h.Get("X-Quik-Reply-Token")); v != "" {
+		return strings.ToLower(v)
+	}
+	var b strings.Builder
+	for _, key := range []string{"To", "Cc", "Delivered-To", "X-Original-To", "Envelope-To"} {
+		for _, v := range h[key] {
+			b.WriteString(v)
+			b.WriteByte(' ')
+		}
+	}
+	if m := plusTokenRe.FindStringSubmatch(b.String()); len(m) > 1 {
+		return strings.ToLower(m[1])
+	}
+	return ""
+}
+
+// AuthFromTrusted reports whether Authentication-Results contains dkim=pass
+// or spf=pass. When authserv is non-empty, that id must appear in the header.
+func AuthFromTrusted(header, authserv string) bool {
+	h := strings.ToLower(header)
+	if strings.TrimSpace(h) == "" {
+		return false
+	}
+	if id := strings.ToLower(strings.TrimSpace(authserv)); id != "" && !strings.Contains(h, id) {
+		return false
+	}
+	return authPassRe.MatchString(h)
+}
+
+var authPassRe = regexp.MustCompile(`(?:^|[\s;])(dkim|spf)=pass(?:$|[\s;])`)
 
 var (
 	tagRe         = regexp.MustCompile(`<[^>]*>`)

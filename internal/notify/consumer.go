@@ -2,11 +2,14 @@ package notify
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -27,17 +30,23 @@ type Consumer struct {
 	mailer *Mailer
 	sender *WebhookSender
 	clk    clock.Clock
+
+	breakMu   sync.Mutex
+	breakFail map[string]int
+	breakOpen map[string]time.Time
 }
 
 // NewConsumer wires the worker jobs.
 func NewConsumer(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger) *Consumer {
 	return &Consumer{
-		cfg:    cfg,
-		pool:   pool,
-		log:    logger.With("component", "notify-consumer"),
-		mailer: NewMailer(cfg),
-		sender: NewWebhookSender(cfg.Notify.AllowPrivateWebhooks),
-		clk:    clock.Real{},
+		cfg:       cfg,
+		pool:      pool,
+		log:       logger.With("component", "notify-consumer"),
+		mailer:    NewMailer(cfg),
+		sender:    NewWebhookSender(cfg.Notify.AllowPrivateWebhooks),
+		clk:       clock.Real{},
+		breakFail: map[string]int{},
+		breakOpen: map[string]time.Time{},
 	}
 }
 
@@ -123,7 +132,9 @@ func (c *Consumer) fanout(ctx context.Context, q db.Querier, ev repo.ClaimedEven
 	tkt, err := tickets.GetTicket(ctx, ev.TenantID, ev.AggregateID, "")
 	if err != nil {
 		if errors.Is(err, repo.ErrTicketNotFound) {
-			return nil // ticket deleted mid-flight: nothing to notify about
+			// Deleted (or already gone) tickets still have a payload. Deliver
+			// webhooks from that payload; there is no row left to read.
+			return c.deliverTicketWebhooks(ctx, nn, ev, repo.Ticket{}, true, chatCard{})
 		}
 		return err
 	}
@@ -223,9 +234,11 @@ func (c *Consumer) fanout(ctx context.Context, q db.Querier, ev repo.ClaimedEven
 			}
 		}
 	default:
-		return nil // linked/deleted/whatever: processed, no pings
+		// linked, merged, time_logged, deleted: no inbox copy. Webhooks
+		// below still deliver every event that carries a payload.
 	}
 
+	loc := c.digestLoc(ctx, nn, ev.TenantID)
 	for _, r := range seen {
 		prefs, err := nn.GetPrefs(ctx, ev.TenantID, r.userID)
 		if err != nil {
@@ -243,7 +256,7 @@ func (c *Consumer) fanout(ctx context.Context, q db.Querier, ev repo.ClaimedEven
 			if err != nil || email == "" {
 				continue // user has no reachable address; skip the channel only
 			}
-			channel, when := c.emailSchedule(prefs)
+			channel, when := c.emailSchedule(prefs, loc)
 			if err := nn.QueueEmail(ctx, ev.TenantID, notifID, r.userID, channel,
 				r.kind, r.title, r.body, r.link, email, when); err != nil {
 				return err
@@ -251,47 +264,84 @@ func (c *Consumer) fanout(ctx context.Context, q db.Querier, ev repo.ClaimedEven
 		}
 	}
 
-	// Chat platforms get human prose — any recipient's rendering is
-	// representative for a room; generic endpoints still get raw facts.
 	var chat chatCard
 	for _, r := range seen {
 		chat = chatCard{title: r.title, body: r.body, link: r.link}
 		break
 	}
+	return c.deliverTicketWebhooks(ctx, nn, ev, tkt, false, chat)
+}
+
+// deliverTicketWebhooks queues one signed POST per subscribed endpoint.
+// fromPayload is set when the ticket row is gone (ticket.deleted): number
+// and title come from the event payload, and the aggregate id is the ticket.
+func (c *Consumer) deliverTicketWebhooks(ctx context.Context, nn *repo.Notify, ev repo.ClaimedEvent, tkt repo.Ticket, fromPayload bool, chat chatCard) error {
+	if len(bytesTrim(ev.Payload)) == 0 || string(ev.Payload) == "null" {
+		return nil
+	}
 	endpoints, err := nn.ActiveEndpointsFor(ctx, ev.TenantID, ev.EventType)
 	if err != nil {
 		return err
 	}
-	if len(endpoints) > 0 {
-		body, _ := json.Marshal(map[string]any{
-			"event":         ev.EventType,
-			"event_id":      ev.ID,
-			"tenant_id":     ev.TenantID,
-			"ticket_id":     tkt.ID,
-			"ticket_number": tkt.Number,
-			"actor":         payload.Actor,
-			"occurred_at":   c.occurredAt(ev),
-			"data":          json.RawMessage(ev.Payload),
-		})
-		for _, ep := range endpoints {
-			b := body
-			if p, ok := chat.payload(ep.Platform); ok {
-				b = p
-			}
-			if err := nn.QueueWebhook(ctx, ev.TenantID, ep.ID, ev.EventType, b); err != nil {
-				return err
-			}
+	if len(endpoints) == 0 {
+		return nil
+	}
+	number, id := tkt.Number, tkt.ID
+	var actor string
+	var p struct {
+		Number string `json:"number"`
+		Actor  string `json:"actor"`
+	}
+	_ = json.Unmarshal(ev.Payload, &p)
+	actor = p.Actor
+	if fromPayload || number == "" {
+		if number == "" {
+			number = p.Number
+		}
+		if id == "" {
+			id = ev.AggregateID
+		}
+	}
+	body, err := json.Marshal(map[string]any{
+		"event":         ev.EventType,
+		"event_id":      ev.ID,
+		"tenant_id":     ev.TenantID,
+		"ticket_id":     id,
+		"ticket_number": number,
+		"actor":         actor,
+		"occurred_at":   c.occurredAt(ev),
+		"data":          json.RawMessage(ev.Payload),
+	})
+	if err != nil {
+		return err
+	}
+	for _, ep := range endpoints {
+		b := body
+		if card, ok := chat.payload(ep.Platform); ok {
+			b = card
+		}
+		if err := nn.QueueWebhook(ctx, ev.TenantID, ep.ID, ev.EventType, b); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
+func bytesTrim(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
+}
+
 // emailSchedule maps prefs to (channel, when): instant vs the daily digest, with
-// quiet hours pushing "when" past the sleep window.
-func (c *Consumer) emailSchedule(prefs repo.Prefs) (string, time.Time) {
+// quiet hours pushing "when" past the sleep window. loc is the tenant zone;
+// a nil loc means the zone was missing or invalid and the digest hour is UTC.
+func (c *Consumer) emailSchedule(prefs repo.Prefs, loc *time.Location) (string, time.Time) {
 	now := c.clk.Now()
 	if prefs.Digest == "daily" {
-		return "email_digest", NextDigest(now, c.cfg.Notify.DigestHour)
+		if loc == nil {
+			c.log.Info("notify: tenant timezone not stored or invalid; digest hour is UTC")
+			loc = time.UTC
+		}
+		return "email_digest", NextDigestIn(now, c.cfg.Notify.DigestHour, loc)
 	}
 	if q, err := parseQuiet(prefs.QuietHours); err == nil && q.InQuiet(now) {
 		return "email", q.NextActive(now)
@@ -310,91 +360,260 @@ func (c *Consumer) DeliverOnce(ctx context.Context) error {
 	}
 	// Digests group by user so "daily" means one email per person, not twelve.
 	digests := map[string][]repo.Delivery{}
+	var deliverErr error
 	for _, d := range emails {
 		if d.Channel == "email_digest" {
 			digests[d.UserID] = append(digests[d.UserID], d)
 			continue
 		}
-		c.sendEmail(ctx, nn, d)
+		deliverErr = errors.Join(deliverErr, c.sendEmail(ctx, nn, d))
 	}
 	for _, items := range digests {
-		c.sendDigest(ctx, nn, items)
+		deliverErr = errors.Join(deliverErr, c.sendDigest(ctx, nn, items))
 	}
 
 	hooks, err := nn.ClaimWebhooks(ctx, c.cfg.Worker.BatchSize)
 	if err != nil {
 		return err
 	}
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		hookErr error
+	)
+	note := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		hookErr = errors.Join(hookErr, err)
+		mu.Unlock()
+	}
+	sem := make(chan struct{}, webhookParallel)
 	for _, w := range hooks {
-		code, sendErr := c.sender.Post(ctx, w)
-		switch {
-		case sendErr == nil && code < 300:
-			_ = nn.FinishWebhook(ctx, w.ID, "sent", "", code, nil)
-			_ = nn.MarkEndpointResult(ctx, w.EndpointID, true, "")
-		case w.Attempts >= maxAttempts:
-			_ = nn.FinishWebhook(ctx, w.ID, "dead", sendErrSafe(sendErr), code, nil)
-			_ = nn.MarkEndpointResult(ctx, w.EndpointID, false, sendErrSafe(sendErr))
-		default:
-			next := c.clk.Now().Add(backoff(w.Attempts))
-			_ = nn.FinishWebhook(ctx, w.ID, "pending", sendErrSafe(sendErr), code, &next)
-			_ = nn.MarkEndpointResult(ctx, w.EndpointID, false, sendErrSafe(sendErr))
+		if c.endpointBlocked(w.EndpointID, c.clk.Now()) {
+			next := c.clk.Now().Add(breakerCooldown)
+			note(c.finishWebhook(ctx, nn, w.ID, "pending", "endpoint breaker open", 0, &next))
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(w repo.WebhookDelivery) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			code, sendErr := c.sender.Post(ctx, w)
+			now := c.clk.Now()
+			switch {
+			case sendErr == nil && code < 300:
+				c.noteEndpoint(w.EndpointID, true, now)
+				note(c.finishWebhook(ctx, nn, w.ID, "sent", "", code, nil))
+				if err := nn.MarkEndpointResult(ctx, w.EndpointID, true, ""); err != nil {
+					c.log.Error("notify: mark endpoint success failed", "endpoint", w.EndpointID, "err", err)
+				}
+			case w.Attempts >= maxAttempts:
+				c.noteEndpoint(w.EndpointID, false, now)
+				note(c.finishWebhook(ctx, nn, w.ID, "dead", sendErrSafe(sendErr), code, nil))
+				if err := nn.MarkEndpointResult(ctx, w.EndpointID, false, sendErrSafe(sendErr)); err != nil {
+					c.log.Error("notify: mark endpoint failure failed", "endpoint", w.EndpointID, "err", err)
+				}
+			default:
+				c.noteEndpoint(w.EndpointID, false, now)
+				next := now.Add(backoff(w.Attempts))
+				note(c.finishWebhook(ctx, nn, w.ID, "pending", sendErrSafe(sendErr), code, &next))
+				if err := nn.MarkEndpointResult(ctx, w.EndpointID, false, sendErrSafe(sendErr)); err != nil {
+					c.log.Error("notify: mark endpoint failure failed", "endpoint", w.EndpointID, "err", err)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	return errors.Join(deliverErr, hookErr)
+}
+
+const (
+	webhookParallel  = 4
+	breakerThreshold = 3
+	breakerCooldown  = 2 * time.Minute
+)
+
+func (c *Consumer) endpointBlocked(id string, now time.Time) bool {
+	c.breakMu.Lock()
+	defer c.breakMu.Unlock()
+	until, ok := c.breakOpen[id]
+	return ok && now.Before(until)
+}
+
+func (c *Consumer) noteEndpoint(id string, ok bool, now time.Time) {
+	c.breakMu.Lock()
+	defer c.breakMu.Unlock()
+	if c.breakFail == nil {
+		c.breakFail = map[string]int{}
+	}
+	if c.breakOpen == nil {
+		c.breakOpen = map[string]time.Time{}
+	}
+	if ok {
+		delete(c.breakFail, id)
+		delete(c.breakOpen, id)
+		return
+	}
+	c.breakFail[id]++
+	if c.breakFail[id] >= breakerThreshold {
+		c.breakOpen[id] = now.Add(breakerCooldown)
+	}
+}
+
+func (c *Consumer) finishEmail(ctx context.Context, nn *repo.Notify, id, status, errmsg string, next *time.Time) error {
+	if err := nn.FinishEmail(ctx, id, status, errmsg, next); err != nil {
+		c.log.Error("notify: finish email failed; retrying", "id", id, "status", status, "err", err)
+		if err2 := nn.FinishEmail(ctx, id, status, errmsg, next); err2 != nil {
+			c.log.Error("notify: finish email retry failed", "id", id, "err", err2)
+			return err2
 		}
 	}
 	return nil
 }
 
-func (c *Consumer) sendEmail(ctx context.Context, nn *repo.Notify, d repo.Delivery) {
+func (c *Consumer) finishWebhook(ctx context.Context, nn *repo.Notify, id, status, errmsg string, code int, next *time.Time) error {
+	if err := nn.FinishWebhook(ctx, id, status, errmsg, code, next); err != nil {
+		c.log.Error("notify: finish webhook failed; retrying", "id", id, "status", status, "err", err)
+		if err2 := nn.FinishWebhook(ctx, id, status, errmsg, code, next); err2 != nil {
+			c.log.Error("notify: finish webhook retry failed", "id", id, "err", err2)
+			return err2
+		}
+	}
+	return nil
+}
+
+func (c *Consumer) sendEmail(ctx context.Context, nn *repo.Notify, d repo.Delivery) error {
 	if !c.mailer.Configured() {
-		_ = nn.FinishEmail(ctx, d.ID, "skipped", "smtp not configured", nil)
-		return
+		return c.finishEmail(ctx, nn, d.ID, "skipped", "smtp not configured", nil)
 	}
 	var opt OutboundOptions
-	if idx := strings.LastIndex(d.Link, "/tickets/"); idx >= 0 {
-		ref := strings.TrimSpace(d.Link[idx+len("/tickets/"):])
-		if ref != "" {
-			rootID := ThreadMessageID(ref, c.cfg.SMTP.From)
-			if d.Kind == "ticket_created" {
-				opt.MessageID = rootID
-			} else {
-				opt.MessageID = ThreadMessageID(ref+"-"+d.ID, c.cfg.SMTP.From)
-				opt.InReplyTo = rootID
-				opt.References = rootID
-			}
+	if ref := ticketRefFromLink(d.Link); ref != "" {
+		rootID := ThreadMessageID(ref, c.cfg.SMTP.From)
+		if d.Kind == "ticket_created" {
+			opt.MessageID = rootID
+		} else {
+			opt.MessageID = ThreadMessageID(ref+"-"+d.ID, c.cfg.SMTP.From)
+			opt.InReplyTo = rootID
+			opt.References = rootID
 		}
+		opt.ReplyTo = c.replyToFor(ctx, d, ref)
 	}
 	if err := c.mailer.Send(d.Target, d.Title, d.Body, opt); err != nil {
 		if d.Attempts >= maxAttempts {
-			_ = nn.FinishEmail(ctx, d.ID, "dead", err.Error(), nil)
-			return
+			return c.finishEmail(ctx, nn, d.ID, "dead", err.Error(), nil)
 		}
 		next := c.clk.Now().Add(backoff(d.Attempts))
-		_ = nn.FinishEmail(ctx, d.ID, "pending", err.Error(), &next)
-		return
+		return c.finishEmail(ctx, nn, d.ID, "pending", err.Error(), &next)
 	}
-	_ = nn.FinishEmail(ctx, d.ID, "sent", "", nil)
+	return c.finishEmail(ctx, nn, d.ID, "sent", "", nil)
 }
 
-func (c *Consumer) sendDigest(ctx context.Context, nn *repo.Notify, items []repo.Delivery) {
+func (c *Consumer) replyToFor(ctx context.Context, d repo.Delivery, ref string) string {
+	if d.TenantID == "" || d.UserID == "" || ref == "" {
+		return ""
+	}
+	fresh, err := newReplyToken()
+	if err != nil {
+		c.log.Error("notify: reply token", "err", err)
+		return ""
+	}
+	var token string
+	err = db.RunInTenantTx(ctx, c.pool, d.TenantID, func(ctx context.Context, q db.Querier) error {
+		r := repo.NewEmailIn(q)
+		id, err := r.TicketIDByNumber(ctx, d.TenantID, ref)
+		if err != nil || id == "" {
+			return err
+		}
+		token, err = r.EnsureReplyToken(ctx, d.TenantID, id, d.UserID, fresh)
+		return err
+	})
+	if err != nil || token == "" {
+		if err != nil {
+			c.log.Warn("notify: reply token not minted", "err", err)
+		}
+		return ""
+	}
+	return PlusAddress(c.cfg.SMTP.From, token)
+}
+
+func newReplyToken() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func ticketRefFromLink(link string) string {
+	const marker = "/tickets/"
+	idx := strings.LastIndex(link, marker)
+	if idx < 0 {
+		return ""
+	}
+	ref := strings.TrimSpace(link[idx+len(marker):])
+	if i := strings.IndexAny(ref, "?#/"); i >= 0 {
+		ref = ref[:i]
+	}
+	return ref
+}
+
+func (c *Consumer) sendDigest(ctx context.Context, nn *repo.Notify, items []repo.Delivery) error {
+	if len(items) == 0 {
+		return nil
+	}
 	ids := make([]string, len(items))
 	for i, it := range items {
 		ids[i] = it.ID
 	}
 	first := items[0]
 	if !c.mailer.Configured() {
+		var err error
 		for _, id := range ids {
-			_ = nn.FinishEmail(ctx, id, "skipped", "smtp not configured", nil)
+			err = errors.Join(err, c.finishEmail(ctx, nn, id, "skipped", "smtp not configured", nil))
 		}
-		return
+		return err
 	}
 	body, _ := nn.MergeDigestTitles(items)
 	if err := c.mailer.Send(first.Target, "Your daily quikticket digest", body); err != nil {
-		next := c.clk.Now().Add(30 * time.Minute)
-		for _, id := range ids {
-			_ = nn.FinishEmail(ctx, id, "pending", err.Error(), &next)
+		status := "pending"
+		var next *time.Time
+		if first.Attempts >= maxAttempts {
+			status = "dead"
+		} else {
+			t := c.clk.Now().Add(30 * time.Minute)
+			next = &t
 		}
-		return
+		var ferr error
+		for _, id := range ids {
+			ferr = errors.Join(ferr, c.finishEmail(ctx, nn, id, status, err.Error(), next))
+		}
+		return ferr
 	}
-	_ = nn.MarkEmailsSent(ctx, ids)
+	if err := nn.MarkEmailsSent(ctx, ids); err != nil {
+		c.log.Error("notify: mark digest sent failed; retrying", "err", err)
+		if err2 := nn.MarkEmailsSent(ctx, ids); err2 != nil {
+			c.log.Error("notify: mark digest sent retry failed", "err", err2)
+			return err2
+		}
+	}
+	return nil
+}
+
+func (c *Consumer) digestLoc(ctx context.Context, nn *repo.Notify, tenantID string) *time.Location {
+	tz, ok := nn.TenantTimezone(ctx, tenantID)
+	if !ok {
+		c.log.Info("notify: tenant timezone not stored; digest hour is UTC", "tenant", tenantID)
+		return time.UTC
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		c.log.Info("notify: tenant timezone invalid; digest hour is UTC", "tenant", tenantID, "timezone", tz)
+		return time.UTC
+	}
+	return loc
 }
 
 // deliverInApp is the inbox half of fan-out. A muted kind skips the row.
@@ -512,7 +731,7 @@ func (c *Consumer) fanoutSLA(ctx context.Context, q db.Querier, ev repo.ClaimedE
 			if err != nil || email == "" {
 				continue
 			}
-			channel, when := c.emailSchedule(prefs)
+			channel, when := c.emailSchedule(prefs, c.digestLoc(ctx, nn, ev.TenantID))
 			if err := nn.QueueEmail(ctx, ev.TenantID, notifID, r.userID, channel,
 				r.kind, r.title, r.body, link, email, when); err != nil {
 				return err
@@ -611,7 +830,7 @@ func (c *Consumer) fanoutChange(ctx context.Context, q db.Querier, ev repo.Claim
 			if err != nil || email == "" {
 				continue
 			}
-			channel, when := c.emailSchedule(prefs)
+			channel, when := c.emailSchedule(prefs, c.digestLoc(ctx, nn, ev.TenantID))
 			if err := nn.QueueEmail(ctx, ev.TenantID, notifID, uid, channel,
 				kind, title, body, link, email, when); err != nil {
 				return err
@@ -709,7 +928,7 @@ func (c *Consumer) fanoutProblem(ctx context.Context, q db.Querier, ev repo.Clai
 			if err != nil || email == "" {
 				continue
 			}
-			channel, when := c.emailSchedule(prefs)
+			channel, when := c.emailSchedule(prefs, c.digestLoc(ctx, nn, ev.TenantID))
 			if err := nn.QueueEmail(ctx, ev.TenantID, notifID, uid, channel,
 				kind, title, body, link, email, when); err != nil {
 				return err
@@ -793,7 +1012,7 @@ func (c *Consumer) fanoutCatalog(ctx context.Context, q db.Querier, ev repo.Clai
 			if err != nil || email == "" {
 				continue
 			}
-			channel, when := c.emailSchedule(prefs)
+			channel, when := c.emailSchedule(prefs, c.digestLoc(ctx, nn, ev.TenantID))
 			if err := nn.QueueEmail(ctx, ev.TenantID, notifID, uid, channel,
 				kind, title, body, link, email, when); err != nil {
 				return err

@@ -100,12 +100,26 @@ func (q Quiet) NextActive(now time.Time) time.Time {
 
 func minutesIn(t time.Time) int { return t.Hour()*60 + t.Minute() }
 
-// NextDigest is the next occurrence of the digest hour (UTC) strictly after now.
+// NextDigest is the next occurrence of the digest hour in UTC, strictly after now.
 func NextDigest(now time.Time, hour int) time.Time {
-	now = now.UTC()
-	today := time.Date(now.Year(), now.Month(), now.Day(), hour, 0, 0, 0, time.UTC)
-	if today.After(now) {
-		return today
+	return NextDigestIn(now, hour, time.UTC)
+}
+
+// NextDigestIn is the next occurrence of hour in loc, strictly after now.
+// A nil loc is UTC. The result is UTC. Calendar-day math avoids a DST drift
+// that a fixed 24h add would introduce.
+func NextDigestIn(now time.Time, hour int, loc *time.Location) time.Time {
+	if loc == nil {
+		loc = time.UTC
 	}
-	return today.Add(24 * time.Hour)
+	if hour < 0 || hour > 23 {
+		hour = 8
+	}
+	local := now.In(loc)
+	candidate := time.Date(local.Year(), local.Month(), local.Day(), hour, 0, 0, 0, loc)
+	if !candidate.After(local) {
+		nd := local.AddDate(0, 0, 1)
+		candidate = time.Date(nd.Year(), nd.Month(), nd.Day(), hour, 0, 0, 0, loc)
+	}
+	return candidate.UTC()
 }

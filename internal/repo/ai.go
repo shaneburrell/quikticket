@@ -32,18 +32,35 @@ func NewAI(q db.Querier) *AIRoutes { return &AIRoutes{Q: q} }
 
 // --- embedding inventory ----------------------------------------------------------
 
-// TicketEmbedQueue lists open-ish tickets whose current text hash is not yet
-// embedded for the model. text = title + description + opening comment, the
-// same composite used for the hash so a re-check in Go is consistent.
+// EmbedDims is the pgvector width of ai_embeddings.embedding.
+const EmbedDims = 1536
+
+// TicketEmbedQueue lists tickets in a non-closed status category whose text
+// changed after the stored vector (or that have no vector yet). A recorded
+// embed failure newer than the ticket is skipped until the ticket changes.
+// The body is title plus description, the same composite hashed on upsert.
 func (r *AIRoutes) TicketEmbedQueue(ctx context.Context, tenantID, model string, limit int) ([]TicketVecRow, error) {
 	rows, err := r.Q.Query(ctx, `
 		SELECT t.id::text, t.number,
 		       t.title || E'\n' || left(coalesce(t.description, ''), 4000) AS body
 		FROM tickets t
-		WHERE t.tenant_id = $1 AND t.status <> 'closed'
-		  AND NOT EXISTS (SELECT 1 FROM ai_embeddings e
-		      WHERE e.entity_id = t.id AND e.entity_type = 'ticket' AND e.model = $2
-		        AND e.content_hash = md5(t.title || E'\n' || left(coalesce(t.description, ''), 4000)))
+		JOIN ticket_statuses st
+		  ON st.tenant_id = t.tenant_id
+		 AND st.ticket_type_id = t.ticket_type_id
+		 AND st.name = t.status
+		WHERE t.tenant_id = $1
+		  AND st.category <> 'closed'
+		  AND st.category <> 'canceled'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM ai_embeddings e
+		      WHERE e.tenant_id = t.tenant_id AND e.entity_id = t.id
+		        AND e.entity_type = 'ticket' AND e.model = $2
+		        AND e.updated_at >= t.updated_at)
+		  AND NOT EXISTS (
+		      SELECT 1 FROM ai_embed_failures f
+		      WHERE f.tenant_id = t.tenant_id AND f.entity_id = t.id
+		        AND f.entity_type = 'ticket' AND f.model = $2
+		        AND f.updated_at >= t.updated_at)
 		ORDER BY t.updated_at LIMIT $3`, tenantID, model, limit)
 	if err != nil {
 		return nil, err
@@ -67,6 +84,9 @@ type TicketVecRow struct {
 }
 
 func (r *AIRoutes) UpsertEmbedding(ctx context.Context, tenantID, entityType, entityID, model string, vec []float32, contentHash string) error {
+	if len(vec) != EmbedDims {
+		return fmt.Errorf("ai: embedding dims %d, want %d", len(vec), EmbedDims)
+	}
 	_, err := r.Q.Exec(ctx, `
 		INSERT INTO ai_embeddings (tenant_id, entity_type, entity_id, model, dims, content_hash, embedding)
 		VALUES ($1, $2, $3, $4, $5, $6, $7::vector)
@@ -77,16 +97,49 @@ func (r *AIRoutes) UpsertEmbedding(ctx context.Context, tenantID, entityType, en
 	return err
 }
 
-// PruneEmbeddings drops vectors for tickets that closed long ago or articles
-// that fell out of the published state. Keeps the ANN index lean.
+// RecordEmbedFailure remembers a per-entity embed error so the next tick
+// skips it until the source row is updated.
+func (r *AIRoutes) RecordEmbedFailure(ctx context.Context, tenantID, entityType, entityID, model, errmsg string) error {
+	if errmsg == "" {
+		errmsg = "embed failed"
+	}
+	_, err := r.Q.Exec(ctx, `
+		INSERT INTO ai_embed_failures (tenant_id, entity_type, entity_id, model, last_error, attempts)
+		VALUES ($1, $2, $3::uuid, $4, $5, 1)
+		ON CONFLICT (tenant_id, entity_type, entity_id, model) DO UPDATE
+		SET last_error = EXCLUDED.last_error,
+		    attempts = ai_embed_failures.attempts + 1,
+		    updated_at = clock_timestamp()`,
+		tenantID, entityType, entityID, model, errmsg)
+	return err
+}
+
+// ClearEmbedFailure drops a recorded failure after a successful upsert.
+func (r *AIRoutes) ClearEmbedFailure(ctx context.Context, tenantID, entityType, entityID, model string) error {
+	_, err := r.Q.Exec(ctx, `
+		DELETE FROM ai_embed_failures
+		WHERE tenant_id = $1 AND entity_type = $2 AND entity_id = $3::uuid AND model = $4`,
+		tenantID, entityType, entityID, model)
+	return err
+}
+
+// PruneEmbeddings drops vectors for tickets in a closed or canceled status
+// category, or articles that fell out of the published state.
 func (r *AIRoutes) PruneEmbeddings(ctx context.Context, tenantID string) (int, error) {
 	res, err := r.Q.Exec(ctx, `
 		DELETE FROM ai_embeddings e
 		WHERE e.tenant_id = $1 AND (
 			(e.entity_type = 'ticket' AND NOT EXISTS (
-				SELECT 1 FROM tickets t WHERE t.id = e.entity_id AND t.status <> 'closed'))
+				SELECT 1 FROM tickets t
+				JOIN ticket_statuses st
+				  ON st.tenant_id = t.tenant_id
+				 AND st.ticket_type_id = t.ticket_type_id
+				 AND st.name = t.status
+				WHERE t.id = e.entity_id AND t.tenant_id = e.tenant_id
+				  AND st.category <> 'closed' AND st.category <> 'canceled'))
 			OR (e.entity_type = 'kb_article' AND NOT EXISTS (
-				SELECT 1 FROM kb_articles a WHERE a.id = e.entity_id AND a.state = 'published')))`, tenantID)
+				SELECT 1 FROM kb_articles a
+				WHERE a.id = e.entity_id AND a.tenant_id = e.tenant_id AND a.state = 'published')))`, tenantID)
 	if err != nil {
 		return 0, err
 	}
@@ -117,7 +170,8 @@ func (r *AIRoutes) VectorTickets(ctx context.Context, tenantID, model string, ve
 	rows, err := r.Q.Query(ctx, `
 		SELECT t.id::text, t.number || ': ' || t.title, t.status,
 		       1 - (e.embedding <=> $3::vector) AS score
-		FROM ai_embeddings e JOIN tickets t ON t.id = e.entity_id
+		FROM ai_embeddings e
+		JOIN tickets t ON t.id = e.entity_id AND t.tenant_id = e.tenant_id
 		WHERE `+where+`
 		ORDER BY e.embedding <=> $3::vector LIMIT $5`, args...)
 	if err != nil {
@@ -134,8 +188,8 @@ func (r *AIRoutes) VectorArticles(ctx context.Context, tenantID, model string, v
 		SELECT a.id::text, a.number || ': ' || a.title, a.slug,
 		       1 - (e.embedding <=> $3::vector) AS score
 		FROM ai_embeddings e
-		JOIN kb_articles a ON a.id = e.entity_id
-		JOIN kb_spaces s ON s.id = a.space_id
+		JOIN kb_articles a ON a.id = e.entity_id AND a.tenant_id = e.tenant_id
+		JOIN kb_spaces s ON s.id = a.space_id AND s.tenant_id = a.tenant_id
 		WHERE e.tenant_id = $1 AND e.entity_type = 'kb_article' AND e.model = $2
 		  AND a.state = 'published'
 		  AND ($5 OR NOT s.is_private)
@@ -235,7 +289,7 @@ func (r *AIRoutes) SearchArticlesKeyword(ctx context.Context, tenantID, q string
 		SELECT a.id::text, a.number || ': ' || a.title, a.slug,
 		       ts_rank(a.search_vector, plainto_tsquery('english', $2)) AS score
 		FROM kb_articles a
-		JOIN kb_spaces s ON s.id = a.space_id
+		JOIN kb_spaces s ON s.id = a.space_id AND s.tenant_id = a.tenant_id
 		WHERE a.tenant_id = $1 AND a.state = 'published'
 		  AND ($4 OR NOT s.is_private)
 		  AND a.search_vector @@ plainto_tsquery('english', $2)
