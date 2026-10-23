@@ -104,7 +104,11 @@ func TestLoadProductionGuards(t *testing.T) {
 	})
 
 	t.Run("production alias requires an MCP token", func(t *testing.T) {
-		setenv(t, map[string]string{"QUIK_ENV": "production"})
+		setenv(t, map[string]string{
+			"QUIK_ENV":            "production",
+			"QUIK_SESSION_SECRET": "a-real-secret-value-here",
+			"QUIK_PUBLIC_URL":     "https://qt.example.com",
+		})
 		cfg, err := Load()
 		if err != nil {
 			t.Fatalf("Load: %v", err)
