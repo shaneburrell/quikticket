@@ -484,7 +484,7 @@ func (s *Server) handleAvatarUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filename := name + ext
-	store, err := storage.NewLocal(s.Cfg.Storage.Dir)
+	store, err := s.avatarStore()
 	if err != nil {
 		s.serverError(w, r, err)
 		return
@@ -529,7 +529,7 @@ func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, http.StatusNotFound, "not_found", "avatar not found")
 		return
 	}
-	store, err := storage.NewLocal(s.Cfg.Storage.Dir)
+	store, err := s.avatarStore()
 	if err != nil {
 		s.serverError(w, r, err)
 		return
@@ -562,6 +562,27 @@ func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 
 func avatarTenantKey(tenantID, file string) string {
 	return "avatars/" + tenantID + "/" + file
+}
+
+// avatarStore uses the configured driver. Avatars used to open a local disk
+// even when attachments were on S3, so a production upload wrote a URL the
+// reader could not open. An empty driver with a directory set keeps the old
+// local-only behavior used by tests and dev configs that never set the driver.
+func (s *Server) avatarStore() (storage.Driver, error) {
+	if s == nil || s.Cfg == nil {
+		return nil, errors.New("avatar storage: nil config")
+	}
+	d, err := storage.Open(s.Cfg)
+	if err != nil {
+		return nil, err
+	}
+	if d != nil {
+		return d, nil
+	}
+	if dir := strings.TrimSpace(s.Cfg.Storage.Dir); dir != "" {
+		return storage.NewLocal(dir)
+	}
+	return nil, errors.New("avatar storage is not configured")
 }
 
 func hasAvatarTraversal(r *http.Request) bool {
