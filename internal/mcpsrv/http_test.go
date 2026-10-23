@@ -3,6 +3,8 @@ package mcpsrv
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -102,5 +104,58 @@ func TestAnonymousWhoamiOverHTTP(t *testing.T) {
 	}
 	if out.Authenticated {
 		t.Errorf("anonymous caller was treated as authenticated: %+v", out)
+	}
+}
+
+// headerTransport stamps Authorization on every MCP HTTP request.
+type headerTransport struct {
+	base http.RoundTripper
+	auth string
+}
+
+func (h headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", h.auth)
+	base := h.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(r)
+}
+
+// TestInvalidBearerDoesNotListAdminTools: a presented token that does not resolve
+// must not receive the admin catalogue from tools/list.
+func TestInvalidBearerDoesNotListAdminTools(t *testing.T) {
+	cfg := testConfig(t)
+	deps := testDeps(cfg)
+	deps.Resolve = func(context.Context, string) (Identity, error) {
+		return Identity{}, errors.New("revoked")
+	}
+	ts := httptest.NewServer(NewHandler(deps))
+	t.Cleanup(ts.Close)
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "quikticket-http-test", Version: "0.0.0"}, nil)
+	session, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
+		Endpoint:   ts.URL,
+		HTTPClient: &http.Client{Transport: headerTransport{auth: "Bearer not-a-real-token"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	tools, err := session.ListTools(context.Background(), nil)
+	if err == nil {
+		names := make([]string, 0, len(tools.Tools))
+		for _, tool := range tools.Tools {
+			names = append(names, tool.Name)
+			if tool.Name == "cmdb_search" || tool.Name == "ticket_create" || tool.Name == "sla_policies_upsert" {
+				t.Fatalf("invalid bearer listed admin tool %s", tool.Name)
+			}
+		}
+		t.Fatalf("invalid bearer tools/list succeeded with %v", names)
+	}
+	if strings.Contains(err.Error(), "cmdb_search") || strings.Contains(err.Error(), "ticket_create") {
+		t.Fatalf("error leaked the catalogue: %v", err)
 	}
 }

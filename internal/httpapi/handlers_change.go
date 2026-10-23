@@ -3,7 +3,6 @@ package httpapi
 import (
 	"errors"
 	"net/http"
-	"strconv"
 
 	"github.com/go-chi/chi/v5"
 
@@ -56,8 +55,14 @@ func (s *Server) handleChangeCreate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleChangeSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit, ok := queryInt(w, r, "limit")
+	if !ok {
+		return
+	}
+	offset, ok := queryInt(w, r, "offset")
+	if !ok {
+		return
+	}
 	owner, err := ownerFilter(q.Get("owner"), s.actorID(r))
 	if err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "invalid_filter", err.Error())

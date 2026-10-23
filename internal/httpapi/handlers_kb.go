@@ -3,7 +3,6 @@ package httpapi
 import (
 	"errors"
 	"net/http"
-	"strconv"
 
 	"github.com/go-chi/chi/v5"
 
@@ -71,8 +70,14 @@ func (s *Server) handleKBArticleCreate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleKBArticleSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit, ok := queryInt(w, r, "limit")
+	if !ok {
+		return
+	}
+	offset, ok := queryInt(w, r, "offset")
+	if !ok {
+		return
+	}
 	f := kb.SearchFilter{
 		Space: q.Get("space"), Q: q.Get("q"), CI: q.Get("ci"),
 		Semantic: q.Get("semantic") == "true", Limit: limit, Offst: offset,
@@ -156,9 +161,9 @@ func (s *Server) handleKBDeadLinks(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleKBSuggest(w http.ResponseWriter, r *http.Request) {
 	text := r.URL.Query().Get("text")
-	k := 0
-	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil {
-		k = n
+	k, ok := queryInt(w, r, "limit")
+	if !ok {
+		return
 	}
 	arts, err := s.KB.SuggestForText(r.Context(), text, k)
 	if err != nil {

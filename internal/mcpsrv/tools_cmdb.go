@@ -96,7 +96,7 @@ func registerCMDBTools(s *mcp.Server, deps Deps) {
 		}
 		cis, total, err := deps.CMDB.Search(c.Context(ctx), cmdb.Filters{
 			Q: in.Q, Class: in.Class, Type: in.Type, Status: in.Status,
-			Criticality: in.Criticality, Limit: in.Limit,
+			Criticality: in.Criticality, Limit: in.Limit, Offset: in.Offset,
 		})
 		if err != nil {
 			return toolErrorOut(errText(err)), cmdbSearchOut{}, nil
@@ -252,12 +252,13 @@ func registerCMDBTools(s *mcp.Server, deps Deps) {
 		Status string `json:"status,omitempty"`
 		Class  string `json:"class,omitempty"`
 		Limit  int    `json:"limit,omitempty"`
+		Offset int    `json:"offset,omitempty" jsonschema:"rows to skip; pair with limit to page"`
 	}) (*mcp.CallToolResult, cmdbAssetsOut, error) {
 		c, err := deps.caller(ctx, req)
 		if err != nil {
 			return nil, cmdbAssetsOut{}, err
 		}
-		assets, total, err := deps.CMDB.SearchAssets(c.Context(ctx), in.Q, in.Status, in.Class, in.Limit, 0)
+		assets, total, err := deps.CMDB.SearchAssets(c.Context(ctx), in.Q, in.Status, in.Class, in.Limit, in.Offset)
 		if err != nil {
 			return toolErrorOut(errText(err)), cmdbAssetsOut{}, nil
 		}
@@ -618,6 +619,7 @@ type cmdbSearchIn struct {
 	Status      string `json:"status,omitempty"`
 	Criticality string `json:"criticality,omitempty"`
 	Limit       int    `json:"limit,omitempty"`
+	Offset      int    `json:"offset,omitempty" jsonschema:"rows to skip; pair with limit to page"`
 }
 
 type cmdbSearchOut struct {

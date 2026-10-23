@@ -252,7 +252,9 @@ func Load() (*Config, error) {
 	c.Bootstrap.RequesterPassword = strOr(os.Getenv("QUIK_BOOTSTRAP_REQUESTER_PASSWORD"), "ChangeMe!23")
 
 	c.MCP.Enabled = boolOr(os.Getenv("QUIK_MCP_ENABLED"), true)
-	c.MCP.RequireToken = boolOr(os.Getenv("QUIK_MCP_REQUIRE_TOKEN"), false)
+	// Production refuses anonymous MCP. Dev and test stay open unless the
+	// operator sets the variable. "production" is accepted alongside "prod".
+	c.MCP.RequireToken = boolOr(os.Getenv("QUIK_MCP_REQUIRE_TOKEN"), c.Env == "prod" || c.Env == "production")
 	c.MCP.MaxReqSizeBytes = int64Or(os.Getenv("QUIK_MCP_MAX_BYTES"), 4<<20)
 	if f, err := floatOr(os.Getenv("QUIK_MCP_CALLS_PER_SEC"), 20); err != nil {
 		return nil, fmt.Errorf("QUIK_MCP_CALLS_PER_SEC: %w", err)

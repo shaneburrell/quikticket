@@ -3,7 +3,6 @@ package httpapi
 import (
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -49,7 +48,11 @@ func (s *Server) handleAITriage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAISimilar(w http.ResponseWriter, r *http.Request) {
 	ref := chi.URLParam(r, "ref")
-	hits, err := s.AI.SimilarTickets(r.Context(), ref, aiLimit(r))
+	n, ok := queryInt(w, r, "limit")
+	if !ok {
+		return
+	}
+	hits, err := s.AI.SimilarTickets(r.Context(), ref, aiLimit(n))
 	if err != nil {
 		failAI(w, r, s, err)
 		return
@@ -72,7 +75,11 @@ func (s *Server) handleAISearchArticles(w http.ResponseWriter, r *http.Request) 
 	if q == "" {
 		q = strings.TrimSpace(r.URL.Query().Get("text"))
 	}
-	hits, err := s.AI.SemanticArticles(r.Context(), q, aiLimit(r))
+	n, ok := queryInt(w, r, "limit")
+	if !ok {
+		return
+	}
+	hits, err := s.AI.SemanticArticles(r.Context(), q, aiLimit(n))
 	if err != nil {
 		failAI(w, r, s, err)
 		return
@@ -80,13 +87,11 @@ func (s *Server) handleAISearchArticles(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"results": hits})
 }
 
-// aiLimit reads the optional ?limit= for AI result lists: default 5, clamped to 1..20.
-func aiLimit(r *http.Request) int {
-	n := 5
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil {
-			n = v
-		}
+// aiLimit clamps the optional ?limit= for AI result lists: default 5, range 1..20.
+// n == 0 means the parameter was absent.
+func aiLimit(n int) int {
+	if n == 0 {
+		n = 5
 	}
 	if n < 1 {
 		n = 1

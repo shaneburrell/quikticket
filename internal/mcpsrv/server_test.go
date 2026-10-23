@@ -13,7 +13,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/shaneburrell/quikticket/internal/authz"
 	"github.com/shaneburrell/quikticket/internal/config"
+	"github.com/shaneburrell/quikticket/internal/tenant"
 	"github.com/shaneburrell/quikticket/internal/tickets"
 )
 
@@ -215,5 +217,56 @@ func TestHTTPEndpointHandshake(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "quikticket") {
 		t.Fatalf("initialize response missing server info: %s", raw)
+	}
+}
+
+// TestToolCallDeniedWithoutPermission proves tools/call enforces the permission
+// map. Knowing the tool name is not enough: a requester token cannot call cmdb_search.
+func TestToolCallDeniedWithoutPermission(t *testing.T) {
+	cfg := testConfig(t)
+	actor := tenant.Actor{TenantID: "t", UserID: "u", Role: tenant.RoleRequester, Name: "req"}
+	deps := testDeps(cfg)
+	deps.StaticIdentity = &Identity{Actor: actor, Grant: authz.GrantFor(actor, nil)}
+
+	ctx := context.Background()
+	server := Build(deps)
+	client := mcp.NewClient(&mcp.Implementation{Name: "quikticket-test", Version: "0.0.0"}, nil)
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "cmdb_search",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("CallTool: %v", err)
+	}
+	if res == nil || !res.IsError {
+		t.Fatalf("expected a permission denial, got %+v", res)
+	}
+	text := ""
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			text += tc.Text
+		}
+	}
+	if !strings.Contains(text, "permission denied") {
+		t.Fatalf("denial text = %q", text)
+	}
+
+	// Personal tools stay callable for the same token.
+	info, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "server_info"})
+	if err != nil {
+		t.Fatalf("server_info: %v", err)
+	}
+	if info.IsError {
+		t.Fatalf("server_info should not be permission-gated: %+v", info.Content)
 	}
 }

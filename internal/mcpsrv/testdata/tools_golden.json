@@ -940,6 +940,10 @@
           "limit": {
             "type": "integer"
           },
+          "offset": {
+            "description": "rows to skip; pair with limit to page",
+            "type": "integer"
+          },
           "q": {
             "type": "string"
           },
@@ -1461,6 +1465,9 @@
             ]
           }
         },
+        "required": [
+          "automations"
+        ],
         "type": "object"
       }
     },
@@ -1879,6 +1886,10 @@
           "mine": {
             "type": "boolean"
           },
+          "offset": {
+            "description": "rows to skip; pair with limit to page",
+            "type": "integer"
+          },
           "state": {
             "type": "string"
           }
@@ -2265,6 +2276,7 @@
         },
         "required": [
           "windows",
+          "freezes",
           "changes"
         ],
         "type": "object"
@@ -2974,6 +2986,10 @@
             "type": "string"
           },
           "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "description": "rows to skip; pair with limit to page",
             "type": "integer"
           },
           "q": {
@@ -3715,6 +3731,10 @@
             "type": "string"
           },
           "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "description": "rows to skip; pair with limit to page",
             "type": "integer"
           },
           "q": {
@@ -4477,6 +4497,9 @@
             ]
           }
         },
+        "required": [
+          "groups"
+        ],
         "type": "object"
       }
     },
@@ -5547,6 +5570,10 @@
           "limit": {
             "type": "integer"
           },
+          "offset": {
+            "description": "rows to skip; pair with limit to page",
+            "type": "integer"
+          },
           "q": {
             "type": "string"
           },
@@ -6505,6 +6532,7 @@
           }
         },
         "required": [
+          "items",
           "unread"
         ],
         "type": "object"
@@ -9041,7 +9069,8 @@
           }
         },
         "required": [
-          "count"
+          "count",
+          "tickets"
         ],
         "type": "object"
       }
@@ -9111,6 +9140,9 @@
             ]
           }
         },
+        "required": [
+          "queues"
+        ],
         "type": "object"
       }
     },
@@ -9455,6 +9487,9 @@
             ]
           }
         },
+        "required": [
+          "rules"
+        ],
         "type": "object"
       }
     },
@@ -11208,7 +11243,8 @@
         "required": [
           "requested",
           "succeeded",
-          "failed"
+          "failed",
+          "items"
         ],
         "type": "object"
       }
@@ -11778,7 +11814,8 @@
         "required": [
           "ticket_id",
           "number",
-          "priority"
+          "priority",
+          "executions"
         ],
         "type": "object"
       }
@@ -12044,7 +12081,10 @@
           }
         },
         "required": [
-          "ticket"
+          "ticket",
+          "comments",
+          "links",
+          "can_transition_to"
         ],
         "type": "object"
       }
@@ -12319,7 +12359,10 @@
           }
         },
         "required": [
-          "ticket"
+          "ticket",
+          "comments",
+          "links",
+          "can_transition_to"
         ],
         "type": "object"
       }
@@ -12524,7 +12567,8 @@
                 "prefix",
                 "default_status",
                 "statuses",
-                "transitions"
+                "transitions",
+                "fields"
               ],
               "type": "object"
             },
@@ -12725,6 +12769,13 @@
           "confirm": {
             "description": "must be true for moves that resolve or close a ticket",
             "type": "boolean"
+          },
+          "expected_version": {
+            "description": "fail if the ticket changed since you read it (optimistic lock); same as If-Match on POST /tickets/{id}/transition",
+            "type": [
+              "null",
+              "integer"
+            ]
           },
           "fields": {
             "additionalProperties": true,
@@ -12991,7 +13042,10 @@
           }
         },
         "required": [
-          "ticket"
+          "ticket",
+          "comments",
+          "links",
+          "can_transition_to"
         ],
         "type": "object"
       }
@@ -13430,7 +13484,10 @@
           }
         },
         "required": [
-          "ticket"
+          "ticket",
+          "comments",
+          "links",
+          "can_transition_to"
         ],
         "type": "object"
       }
@@ -13787,7 +13844,10 @@
           }
         },
         "required": [
-          "open_for_me"
+          "open_for_me",
+          "assigned_to_me",
+          "requested_by_me",
+          "unassigned"
         ],
         "type": "object"
       }
@@ -13990,7 +14050,8 @@
           }
         },
         "required": [
-          "count"
+          "count",
+          "tickets"
         ],
         "type": "object"
       }

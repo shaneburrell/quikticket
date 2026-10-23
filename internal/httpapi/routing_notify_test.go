@@ -263,6 +263,18 @@ func TestWebhooksREST(t *testing.T) {
 	if rec = r.doAs(t, "requester", "GET", "/api/v1/webhooks", nil); rec.Result().StatusCode != http.StatusForbidden {
 		t.Fatalf("requester webhooks read must 403, got %d", rec.Result().StatusCode)
 	}
+	// RoutingRead (agent) is not enough: the list route requires routing:manage,
+	// the same gate as create, update, and delete.
+	if rec = r.doAs(t, "agent", "GET", "/api/v1/webhooks", nil); rec.Result().StatusCode != http.StatusForbidden {
+		t.Fatalf("agent webhooks list must 403, got %d %s", rec.Result().StatusCode, rec.Body.String())
+	}
+	var denied map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &denied); err != nil {
+		t.Fatal(err)
+	}
+	if denied["code"] != "permission_denied" {
+		t.Fatalf("webhook list denial code = %v", denied["code"])
+	}
 }
 
 // TestSSEStreamLive proves the acceptance clock: a notification created after the

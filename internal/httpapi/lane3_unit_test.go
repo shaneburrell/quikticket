@@ -94,10 +94,9 @@ func TestDomainMappersShareCommonErrors(t *testing.T) {
 }
 
 func TestAILimitClamp(t *testing.T) {
-	for raw, want := range map[string]int{"": 5, "abc": 5, "0": 1, "-3": 1, "7": 7, "20": 20, "99": 20} {
-		r := httptest.NewRequest("GET", "/ai/x?limit="+raw, nil)
-		if got := aiLimit(r); got != want {
-			t.Errorf("limit=%q: got %d want %d", raw, got, want)
+	for n, want := range map[int]int{0: 5, -3: 1, 7: 7, 20: 20, 99: 20} {
+		if got := aiLimit(n); got != want {
+			t.Errorf("limit=%d: got %d want %d", n, got, want)
 		}
 	}
 }

@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -28,8 +27,7 @@ func (s *Server) handleFeatureSet(w http.ResponseWriter, r *http.Request) {
 		Enabled bool   `json:"enabled"`
 		Note    string `json:"note"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&in); err != nil {
-		writeProblem(w, r, http.StatusBadRequest, "invalid_json", "expected {enabled, note?}")
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if err := s.Features.Set(r.Context(), chi.URLParam(r, "key"), in.Enabled, in.Note); err != nil {

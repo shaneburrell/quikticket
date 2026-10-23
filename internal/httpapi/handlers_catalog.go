@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 
 	"github.com/go-chi/chi/v5"
 
@@ -135,8 +134,14 @@ func (s *Server) handleCatalogOrder(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCatalogOrderSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit, ok := queryInt(w, r, "limit")
+	if !ok {
+		return
+	}
+	offset, ok := queryInt(w, r, "offset")
+	if !ok {
+		return
+	}
 	f := catalog.OrderFilter{State: q.Get("state"), Mine: q.Get("mine") == "true", Limit: limit, Offst: offset}
 	orders, total, err := s.Catalog.Search(r.Context(), f)
 	if err != nil {

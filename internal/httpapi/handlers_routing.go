@@ -263,11 +263,9 @@ func (s *Server) handleWebhookDelete(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 	unread := r.URL.Query().Get("unread") == "true"
-	limit := 0
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := json.Number(v).Int64(); err == nil {
-			limit = int(n)
-		}
+	limit, ok := queryInt(w, r, "limit")
+	if !ok {
+		return
 	}
 	items, count, err := s.Notify.Inbox(r.Context(), unread, limit)
 	if err != nil {

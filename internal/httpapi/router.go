@@ -96,8 +96,9 @@ func NewRouter(srv *Server) http.Handler {
 		srv.limiter = newLimiter()
 	}
 
+	// RequestID wraps Recoverer so a panic log includes the correlation id.
+	r.Use(RequestID(srv.Cfg.Security.TrustedProxies))
 	r.Use(Recoverer(srv.Logger))
-	r.Use(RequestID)
 	r.Use(RealIP(srv.Cfg.Security.TrustedProxies))
 	r.Use(AccessLog(srv.Logger))
 	r.Use(SecurityHeaders(strings.HasPrefix(srv.Cfg.PublicURL, "https://")))
@@ -111,7 +112,7 @@ func NewRouter(srv *Server) http.Handler {
 	r.Use(func(next http.Handler) http.Handler {
 		timed := timeout(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			if req.URL.Path == "/api/v1/events/stream" {
+			if streamPath(req.URL.Path) {
 				w.Header().Set("Cache-Control", "no-store")
 				next.ServeHTTP(w, req)
 				return
@@ -520,7 +521,7 @@ func NewRouter(srv *Server) http.Handler {
 			auth.Post("/change-freezes", srv.RequirePerm(authz.ChangeApprove)(srv.handleChangeFreezeUpsert))
 			auth.Delete("/change-freezes/{id}", srv.RequirePerm(authz.ChangeApprove)(srv.handleChangeFreezeDelete))
 
-			auth.Get("/webhooks", srv.handleWebhooksList)
+			auth.Get("/webhooks", srv.RequirePerm(authz.RoutingManage)(srv.handleWebhooksList))
 			auth.Get("/email/ingestions", srv.RequirePerm(authz.TicketsReadAll)(srv.handleEmailIngestions))
 			auth.Post("/imports/users", srv.RequirePerm(authz.UserInvite)(srv.handleImportUsers))
 			auth.Post("/imports/tickets", srv.RequirePerm(authz.TicketsCreate)(srv.handleImportTickets))

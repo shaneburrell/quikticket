@@ -42,6 +42,7 @@ func registerTicketTools(s *mcp.Server, deps Deps) {
 			st := schemaTypeOut{
 				Name: t.Name, Label: t.Label, Prefix: t.Prefix,
 				IsIncident: t.IsIncident, DefaultStatus: t.Default,
+				Statuses: []statusOut{}, Transitions: []transitionOut{}, Fields: []fieldOut{},
 			}
 			for _, s := range t.Statuses {
 				st.Statuses = append(st.Statuses, statusOut{Name: s.Name, Label: s.Label, Category: s.Category, Final: s.IsFinal})
@@ -89,7 +90,7 @@ func registerTicketTools(s *mcp.Server, deps Deps) {
 		if err != nil {
 			return toolErrorOut(errText(err)), searchOut{}, nil
 		}
-		out := searchOut{Count: len(page.Items), NextCursor: page.NextCursor, Sort: page.Sort}
+		out := searchOut{Count: len(page.Items), NextCursor: page.NextCursor, Sort: page.Sort, Tickets: []ticketSummaryOut{}}
 		for _, t := range page.Items {
 			out.Tickets = append(out.Tickets, ticketSummary(t))
 		}
@@ -110,7 +111,10 @@ func registerTicketTools(s *mcp.Server, deps Deps) {
 		if err != nil {
 			return toolErrorOut(errText(err)), ticketDetailOut{}, nil
 		}
-		out := ticketDetailOut{Ticket: ticketSummary(tkt), Description: tkt.Description}
+		out := ticketDetailOut{
+			Ticket: ticketSummary(tkt), Description: tkt.Description,
+			Comments: []commentOut{}, Links: []linkOut{}, CanTransitionTo: []transitionStateOut{},
+		}
 		if len(tkt.CustomFields) > 0 {
 			var custom map[string]any
 			if err := json.Unmarshal(tkt.CustomFields, &custom); err == nil {
@@ -266,6 +270,7 @@ func registerTicketTools(s *mcp.Server, deps Deps) {
 		}
 		tkt, view, err := deps.Tickets.Transition(cctx, in.ID, tickets.TransitionInput{
 			To: in.To, Comment: in.Comment, Visibility: in.Visibility, Fields: in.Fields,
+			ExpectedVersion: in.ExpectedVersion,
 		})
 		if err != nil {
 			return toolErrorOut(errText(err)), ticketDetailOut{}, nil
@@ -333,7 +338,7 @@ func registerTicketTools(s *mcp.Server, deps Deps) {
 		if err != nil {
 			return toolErrorOut(errText(err)), bulkOut{}, nil
 		}
-		out := bulkOut{Requested: res.Requested, Succeeded: res.Succeeded, Failed: res.Failed}
+		out := bulkOut{Requested: res.Requested, Succeeded: res.Succeeded, Failed: res.Failed, Items: []bulkItemOut{}}
 		for _, item := range res.Items {
 			out.Items = append(out.Items, bulkItemOut{ID: item.ID, OK: item.OK, Error: item.Error})
 		}
@@ -503,6 +508,9 @@ func registerTicketTools(s *mcp.Server, deps Deps) {
 				Items []repo.ChecklistItem `json:"items"`
 			}{}, nil
 		}
+		if items == nil {
+			items = []repo.ChecklistItem{}
+		}
 		return nil, struct {
 			Items []repo.ChecklistItem `json:"items"`
 		}{Items: items}, nil
@@ -602,6 +610,9 @@ func registerTicketTools(s *mcp.Server, deps Deps) {
 			return toolErrorOut(errText(err)), struct {
 				Entries []repo.TimeEntry `json:"entries"`
 			}{}, nil
+		}
+		if entries == nil {
+			entries = []repo.TimeEntry{}
 		}
 		return nil, struct {
 			Entries []repo.TimeEntry `json:"entries"`

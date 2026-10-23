@@ -56,7 +56,7 @@ func registerRoutingTools(s *mcp.Server, deps Deps) {
 			return nil, groupsOut{}, err
 		}
 		cctx := c.Context(ctx)
-		out := groupsOut{}
+		out := groupsOut{Groups: []groupView{}}
 		if in.WithMembers {
 			details, err := deps.Routing.Workload(cctx)
 			if err != nil {
@@ -91,6 +91,9 @@ func registerRoutingTools(s *mcp.Server, deps Deps) {
 		queues, err := deps.Routing.ListQueues(c.Context(ctx))
 		if err != nil {
 			return toolErrorOut(errText(err)), queuesOut{}, nil
+		}
+		if queues == nil {
+			queues = []repo.Queue{}
 		}
 		return nil, queuesOut{Queues: queues}, nil
 	})
@@ -130,7 +133,7 @@ func registerRoutingTools(s *mcp.Server, deps Deps) {
 		if err != nil {
 			return toolErrorOut(errText(err)), searchOut{}, nil
 		}
-		out := searchOut{Count: len(page.Items), NextCursor: page.NextCursor, Sort: page.Sort}
+		out := searchOut{Count: len(page.Items), NextCursor: page.NextCursor, Sort: page.Sort, Tickets: []ticketSummaryOut{}}
 		for _, t := range page.Items {
 			out.Tickets = append(out.Tickets, ticketSummary(t))
 		}
@@ -331,6 +334,9 @@ func registerNotifyTools(s *mcp.Server, deps Deps) {
 		if err != nil {
 			return toolErrorOut(errText(err)), inboxOut{}, nil
 		}
+		if items == nil {
+			items = []repo.Notification{}
+		}
 		return nil, inboxOut{Items: items, Unread: unread}, nil
 	})
 
@@ -407,7 +413,7 @@ func registerNotifyTools(s *mcp.Server, deps Deps) {
 // --- input/output shapes -------------------------------------------------------
 
 type groupsOut struct {
-	Groups []groupView `json:"groups,omitempty" jsonschema:"assignment groups"`
+	Groups []groupView `json:"groups" jsonschema:"assignment groups"`
 }
 
 type groupView struct {
@@ -432,11 +438,11 @@ func toGroupView(g repo.Group) groupView {
 }
 
 type queuesOut struct {
-	Queues []repo.Queue `json:"queues,omitempty" jsonschema:"work queues with open counts"`
+	Queues []repo.Queue `json:"queues" jsonschema:"work queues with open counts"`
 }
 
 type rulesOut struct {
-	Rules []ruleView `json:"rules,omitempty" jsonschema:"the rulebook in evaluation order"`
+	Rules []ruleView `json:"rules" jsonschema:"the rulebook in evaluation order"`
 }
 
 // ruleView decodes the raw jsonb columns: the MCP SDK validates output against a
@@ -486,7 +492,7 @@ type ruleOut struct {
 }
 
 type inboxOut struct {
-	Items  []repo.Notification `json:"items,omitempty" jsonschema:"inbox rows, newest first"`
+	Items  []repo.Notification `json:"items" jsonschema:"inbox rows, newest first"`
 	Unread int                 `json:"unread" jsonschema:"how many are still unread"`
 }
 
@@ -545,7 +551,7 @@ func toAutomationView(r repo.AutomationRule) automationView {
 }
 
 type automationsOut struct {
-	Automations []automationView `json:"automations,omitempty" jsonschema:"automation rules"`
+	Automations []automationView `json:"automations" jsonschema:"automation rules"`
 }
 
 type automationOut struct {
@@ -582,5 +588,5 @@ type ticketExplainOut struct {
 	Group      string              `json:"group,omitempty"`
 	Assignee   string              `json:"assignee,omitempty"`
 	Priority   string              `json:"priority"`
-	Executions []ruleExecutionView `json:"executions,omitempty"`
+	Executions []ruleExecutionView `json:"executions"`
 }

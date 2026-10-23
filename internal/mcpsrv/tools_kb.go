@@ -56,13 +56,14 @@ func registerKBTools(s *mcp.Server, deps Deps) {
 		CI       string `json:"ci,omitempty"`
 		Semantic bool   `json:"semantic,omitempty"`
 		Limit    int    `json:"limit,omitempty"`
+		Offset   int    `json:"offset,omitempty" jsonschema:"rows to skip; pair with limit to page"`
 	}) (*mcp.CallToolResult, kbSearchOut, error) {
 		c, err := deps.caller(ctx, req)
 		if err != nil {
 			return nil, kbSearchOut{}, err
 		}
 		arts, total, err := deps.KB.Search(c.Context(ctx), kb.SearchFilter{
-			Q: in.Q, Space: in.Space, CI: in.CI, Semantic: in.Semantic, Limit: in.Limit,
+			Q: in.Q, Space: in.Space, CI: in.CI, Semantic: in.Semantic, Limit: in.Limit, Offst: in.Offset,
 		})
 		if err != nil {
 			return toolErrorOut(errText(err)), kbSearchOut{}, nil
