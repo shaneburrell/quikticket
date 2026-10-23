@@ -89,13 +89,16 @@ func (s *Service) Login(ctx context.Context, email, password, tenantSlug, ip, us
 		return zero, ErrInvalidCredentials
 	}
 
-	locked, until, err := ident.IsLocked(ctx, member.TenantID, email)
+	locked, _, err := ident.IsLocked(ctx, member.TenantID, email)
 	if err != nil {
 		return zero, err
 	}
 	if locked {
+		// The account stays locked, but the client sees the same response as an
+		// unknown user. Verify anyway so this branch does not skip the slow hash.
+		_ = VerifyPassword(password, user.PasswordHash)
 		s.audit(ctx, member.TenantID, user.ID, email, "login", "locked", "password", ip, userAgent, "{}")
-		return zero, fmt.Errorf("%w: try again after %s", repo.ErrLocked, until.UTC().Format(time.RFC3339))
+		return zero, ErrInvalidCredentials
 	}
 
 	if !VerifyPassword(password, user.PasswordHash) {
@@ -152,7 +155,7 @@ func (s *Service) Login(ctx context.Context, email, password, tenantSlug, ip, us
 	}
 	expires := s.clock.Now().Add(s.cfg.SessionLifetime())
 	sessionID, err := ident.CreateSession(ctx, member.TenantID, user.ID,
-		HashToken(sessionToken), HashToken(csrfToken), ip, userAgent, expires)
+		s.hashSession(sessionToken), HashToken(csrfToken), ip, userAgent, expires)
 	if err != nil {
 		return zero, err
 	}
@@ -192,12 +195,25 @@ func (s *Service) requireMFA(ctx context.Context, userID, code string) error {
 	if code == "" {
 		return ErrMFARequired
 	}
-	step, ok := totpMatchStep(secret, code, s.clock.Now())
+	plain, err := s.openTOTP(secret)
+	if err != nil {
+		return err
+	}
+	step, ok := totpMatchStep(plain, code, s.clock.Now())
 	if !ok {
 		return ErrMFACode
 	}
-	// A code already accepted for this user cannot be replayed in the same window.
+	// The in-memory guard is a same-process fast path. The database claim is
+	// what stops another API replica from accepting the same timestep.
 	if !s.totpSeen.claim(userID, step) {
+		return ErrMFACode
+	}
+	claimed, err := s.ident().ClaimTOTPStep(ctx, userID, step)
+	if err != nil {
+		s.totpSeen.reset(userID)
+		return err
+	}
+	if !claimed {
 		return ErrMFACode
 	}
 	return nil
@@ -218,7 +234,7 @@ func (s *Service) resolveMembership(ctx context.Context, userID, tenantSlug stri
 
 // ActorFromSession resolves a cookie session into an actor.
 func (s *Service) ActorFromSession(ctx context.Context, token string) (tenant.Actor, string, error) {
-	session, err := s.ident().SessionByToken(ctx, HashToken(token))
+	session, err := s.ident().SessionByToken(ctx, s.hashSession(token))
 	if err != nil {
 		return tenant.Actor{}, "", err
 	}
@@ -242,11 +258,21 @@ func (s *Service) ActorFromSession(ctx context.Context, token string) (tenant.Ac
 
 // SessionCSRFHash returns the stored CSRF hash for a session token, for CSRF checks.
 func (s *Service) SessionCSRFHash(ctx context.Context, token string) (string, error) {
-	session, err := s.ident().SessionByToken(ctx, HashToken(token))
+	session, err := s.ident().SessionByToken(ctx, s.hashSession(token))
 	if err != nil {
 		return "", err
 	}
 	return session.CSRFHash, nil
+}
+
+func (s *Service) hashSession(token string) string {
+	production := false
+	secret := ""
+	if s.cfg != nil {
+		production = s.cfg.IsProduction()
+		secret = s.cfg.SessionSecret
+	}
+	return HashSessionToken(production, secret, token)
 }
 
 // Logout revokes a session.
@@ -332,8 +358,13 @@ func (s *Service) TouchCredential(ctx context.Context, sessionID, tokenID string
 }
 
 // MintToken creates a long-lived API token. The plaintext is returned exactly once and
-// only the hash is stored.
-func (s *Service) MintToken(ctx context.Context, actor tenant.Actor, name string, scopes []string, expires *time.Time) (plaintext string, tokenID string, err error) {
+// only the hash is stored. The token belongs to the actor on ctx; a user id in the
+// supplied actor that does not match is refused.
+func (s *Service) MintToken(ctx context.Context, supplied tenant.Actor, name string, scopes []string, expires *time.Time) (plaintext string, tokenID string, err error) {
+	actor, err := s.requireTokenActor(ctx, supplied)
+	if err != nil {
+		return "", "", err
+	}
 	if strings.TrimSpace(name) == "" {
 		return "", "", errors.New("authn: token name is required")
 	}
@@ -363,8 +394,21 @@ func (s *Service) MintToken(ctx context.Context, actor tenant.Actor, name string
 	return plaintext, tokenID, nil
 }
 
-// RevokeToken removes an API token.
-func (s *Service) RevokeToken(ctx context.Context, actor tenant.Actor, tokenID string) error {
+// ListTokens returns the caller's tenant tokens. The tenant id comes from ctx.
+func (s *Service) ListTokens(ctx context.Context) ([]repo.APIToken, error) {
+	actor, err := s.requireTokenActor(ctx, tenant.Actor{})
+	if err != nil {
+		return nil, err
+	}
+	return s.ident().ListAPITokens(ctx, actor.TenantID)
+}
+
+// RevokeToken removes an API token owned by the actor on ctx.
+func (s *Service) RevokeToken(ctx context.Context, supplied tenant.Actor, tokenID string) error {
+	actor, err := s.requireTokenActor(ctx, supplied)
+	if err != nil {
+		return err
+	}
 	if err := s.ident().RevokeAPIToken(ctx, actor.TenantID, tokenID); err != nil {
 		return err
 	}
@@ -624,7 +668,7 @@ func (s *Service) issueSession(ctx context.Context, ident *repo.Identity, user r
 	}
 	expires := s.clock.Now().Add(s.cfg.SessionLifetime())
 	sessionID, err := ident.CreateSession(ctx, member.TenantID, user.ID,
-		HashToken(sessionToken), HashToken(csrfToken), "", "", expires)
+		s.hashSession(sessionToken), HashToken(csrfToken), "", "", expires)
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -681,6 +725,25 @@ func actorFromMembership(user repo.User, member repo.Membership, via string) ten
 		Role:     member.Role,
 		Via:      via,
 	}
+}
+
+// requireTokenActor demands token:manage and refuses a supplied identity that
+// is not the actor already on ctx.
+func (s *Service) requireTokenActor(ctx context.Context, supplied tenant.Actor) (tenant.Actor, error) {
+	if err := authz.Require(ctx, authz.TokenManage); err != nil {
+		return tenant.Actor{}, err
+	}
+	actor, ok := tenant.FromContext(ctx)
+	if !ok || actor.UserID == "" || actor.TenantID == "" {
+		return tenant.Actor{}, authz.ErrNoActor
+	}
+	if supplied.UserID != "" && supplied.UserID != actor.UserID {
+		return tenant.Actor{}, authz.ErrDenied{Permission: "self"}
+	}
+	if supplied.TenantID != "" && supplied.TenantID != actor.TenantID {
+		return tenant.Actor{}, authz.ErrDenied{Permission: "self"}
+	}
+	return actor, nil
 }
 
 func (s *Service) audit(ctx context.Context, tenantID, userID, email, action, outcome, via, ip, ua, detail string) {

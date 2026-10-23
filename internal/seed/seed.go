@@ -22,7 +22,13 @@ import (
 )
 
 // Run is idempotent: existing rows are left alone, missing rows are created.
+// Production and staging refuse unless break-glass is set and the bootstrap
+// passwords are not the defaults. Both `quikticket seed` and `quikticket serve --seed`
+// call this function, so the refusal applies without a cli change.
 func Run(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, logger *slog.Logger) error {
+	if err := guard(cfg); err != nil {
+		return err
+	}
 	b := cfg.Bootstrap
 
 	var tenantID string

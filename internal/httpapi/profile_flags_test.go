@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
@@ -31,6 +32,35 @@ func TestOIDCStartRefusesUntilConfigured(t *testing.T) {
 	s.handleOIDCStart(rec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/start", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("empty client: status %d", rec.Code)
+	}
+}
+
+func TestOIDCVerifiedEmailRequiresExplicitTrue(t *testing.T) {
+	yes := true
+	no := false
+	if email, err := oidcVerifiedEmail("ada@example.test", &yes); err != nil || email != "ada@example.test" {
+		t.Fatalf("verified: %q %v", email, err)
+	}
+	if _, err := oidcVerifiedEmail("ada@example.test", nil); err == nil {
+		t.Fatal("missing email_verified was accepted")
+	}
+	if _, err := oidcVerifiedEmail("ada@example.test", &no); err == nil {
+		t.Fatal("email_verified false was accepted")
+	}
+	if _, err := oidcVerifiedEmail("  ", &yes); err == nil {
+		t.Fatal("blank email was accepted")
+	}
+}
+
+func TestOIDCIssuerRequiresHTTPSInProduction(t *testing.T) {
+	s := &Server{Cfg: &config.Config{Env: "production"}}
+	s.Cfg.OIDC.Issuer = "http://idp.example"
+	if _, err := s.oidcDiscover(context.Background()); err == nil {
+		t.Fatal("production accepted an http issuer")
+	}
+	s.Cfg.Env = "prod"
+	if _, err := s.oidcDiscover(context.Background()); err == nil {
+		t.Fatal("prod accepted an http issuer")
 	}
 }
 

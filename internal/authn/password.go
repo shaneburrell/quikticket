@@ -3,14 +3,18 @@
 package authn
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
 	"github.com/alexedwards/argon2id"
+
+	"github.com/shaneburrell/quikticket/internal/config"
 )
 
 // Password hashing parameters. Argon2id per OWASP guidance; the cost factors are
@@ -73,6 +77,19 @@ func NewToken(n int) (string, error) {
 func HashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return fmt.Sprintf("%x", sum)
+}
+
+// HashSessionToken is the stored verifier for a browser session cookie.
+// A non-default secret is HMAC-SHA256 keyed material, so rotating
+// QUIK_SESSION_SECRET invalidates outstanding cookies. Outside production the
+// documented dev default stays on the unkeyed hash so local cookies keep working.
+func HashSessionToken(production bool, secret, token string) string {
+	if !production && (secret == "" || secret == config.DevSessionSecret()) {
+		return HashToken(token)
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(token))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // ConstantTimeEqual compares two strings without leaking length-independent timing.
