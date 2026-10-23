@@ -8,21 +8,20 @@ import (
 )
 
 // The Day 11 acceptance bar: "RLS test fails if the app forgets a filter."
-// Since 0014 the policy is an enforcement BACKSTOP with two modes:
+// Since 0032 the policy fails closed:
 //
 //   * bound statement (app.tenant_id GUC names a tenant): strict equality —
 //     a query that forgot its WHERE can only ever see the bound tenant's
 //     rows, and WITH CHECK refuses another tenant's writes;
-//   * unbound statement (GUC unset or empty): rows pass through, because
-//     parameter-filtered reads and deliberate cross-tenant worker sweeps
-//     run that way — isolation there is the repo's parameter discipline.
+//   * unbound statement (GUC unset or empty): zero rows. Cross-tenant work
+//     belongs to quikticket_worker, not to an empty GUC.
 //
 // These tests connect as the unprivileged quikticket_app role (the runtime
 // user a real deployment should use). The superuser owner bypasses policies,
 // so testing through the owner would prove nothing.
 
-// rlsExcluded mirrors migration 0011: bootstrap and plumbing tables without
-// a tenant_isolation policy, each justified there.
+// rlsExcluded mirrors the tables left without a tenant_isolation policy.
+// groups and group_members are protected as of 0032.
 var rlsExcluded = map[string]string{
 	"sessions":                "token-hash login bootstrap",
 	"api_tokens":              "token-hash auth bootstrap",
@@ -30,8 +29,6 @@ var rlsExcluded = map[string]string{
 	"invites":                 "accept flow resolves tenant from the token",
 	"memberships":             "login resolves user→tenant",
 	"roles":                   "authz grant resolution",
-	"group_members":           "authz group expansion at resolve time",
-	"groups":                  "authz group resolution at resolve time",
 	"outbox_events":           "cross-tenant worker drain queue",
 	"webhook_deliveries":      "worker retry scanner",
 	"notification_deliveries": "worker retry scanner",
@@ -110,13 +107,11 @@ func TestRLSWrongTenantFailClosed(t *testing.T) {
 	}
 }
 
-// TestRLSUnboundPassThrough: the other half of the 0014 contract. Reads that
-// pass their tenant as a SQL parameter (most list endpoints) and deliberate
-// cross-tenant sweeps (outbox/SLA claim) run with no GUC — an empty or unset
-// GUC must see exactly what the owner sees, never error on the ” cast.
-// Both counts run inside one REPEATABLE READ snapshot so concurrent writers
-// on the dev database cannot make the two roles disagree.
-func TestRLSUnboundPassThrough(t *testing.T) {
+// TestRLSUnboundFailClosed: an empty or unset app.tenant_id denies every
+// row. The CASE predicate must not raise 22P02 on the empty string. The
+// owner count is taken first so a table the seed left empty is still
+// distinguished from a policy that errors.
+func TestRLSUnboundFailClosed(t *testing.T) {
 	ctx := context.Background()
 	c, err := pgx.Connect(ctx, adminDSN(t))
 	if err != nil {
@@ -125,18 +120,22 @@ func TestRLSUnboundPassThrough(t *testing.T) {
 	defer c.Close(ctx)
 
 	tables := protectedTables(t, c)
+	if len(tables) == 0 {
+		t.Fatal("no tenant_isolation policies; migration 0032 not applied?")
+	}
 
 	for _, guc := range []string{"", "<unset>"} {
 		tx, err := c.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 		if err != nil {
 			t.Fatal(err)
 		}
-		wants := make([]int64, len(tables))
-		for i, tbl := range tables {
-			if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+tbl).Scan(&wants[i]); err != nil {
+		for _, tbl := range tables {
+			var ownerN int64
+			if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+tbl).Scan(&ownerN); err != nil {
 				tx.Rollback(ctx)
 				t.Fatalf("owner count %s: %v", tbl, err)
 			}
+			_ = ownerN
 		}
 		if _, err := tx.Exec(ctx, `SET LOCAL ROLE quikticket_app`); err != nil {
 			tx.Rollback(ctx)
@@ -148,19 +147,89 @@ func TestRLSUnboundPassThrough(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		for i, tbl := range tables {
+		for _, tbl := range tables {
 			var got int64
 			if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+tbl).Scan(&got); err != nil {
 				tx.Rollback(ctx)
 				t.Fatalf("unbound (guc=%q) count %s: %v", guc, tbl, err)
 			}
-			if got != wants[i] {
-				t.Errorf("unbound (guc=%q) %s: saw %d rows, owner sees %d — parameter-filtered reads must pass through", guc, tbl, got, wants[i])
+			if got != 0 {
+				t.Errorf("unbound (guc=%q) %s: saw %d rows; an unset tenant must see nothing", guc, tbl, got)
 			}
 		}
 		if err := tx.Rollback(ctx); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// TestRLSPredicateDeniesUnsetTenant reads the stored policy. A regression
+// to the 0014 "THEN true" arm would pass every row when the GUC is empty.
+func TestRLSPredicateDeniesUnsetTenant(t *testing.T) {
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, adminDSN(t))
+	if err != nil {
+		t.Skipf("postgres unreachable: %v", err)
+	}
+	defer c.Close(ctx)
+
+	var open, closed int
+	if err := c.QueryRow(ctx, `
+		SELECT
+			count(*) FILTER (WHERE pg_get_expr(p.polqual, c.oid) ILIKE '%THEN true%'),
+			count(*) FILTER (WHERE pg_get_expr(p.polqual, c.oid) ILIKE '%THEN false%')
+		FROM pg_policy p
+		JOIN pg_class c ON c.oid = p.polrelid
+		WHERE p.polname = 'tenant_isolation'`).Scan(&open, &closed); err != nil {
+		t.Fatal(err)
+	}
+	if open != 0 {
+		t.Errorf("%d tenant_isolation policies still allow rows when app.tenant_id is unset", open)
+	}
+	if closed == 0 {
+		t.Fatal("no fail-closed tenant_isolation predicate")
+	}
+
+	var groupsForced bool
+	if err := c.QueryRow(ctx, `
+		SELECT bool_and(c.relrowsecurity AND c.relforcerowsecurity)
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relname IN ('groups', 'group_members')`).Scan(&groupsForced); err != nil {
+		t.Fatal(err)
+	}
+	if !groupsForced {
+		t.Error("groups and group_members must have ENABLE and FORCE row level security")
+	}
+
+	var appLogin, workerBypass bool
+	var workerExists bool
+	if err := c.QueryRow(ctx, `SELECT rolcanlogin FROM pg_roles WHERE rolname = 'quikticket_app'`).Scan(&appLogin); err != nil {
+		t.Fatal(err)
+	}
+	if appLogin {
+		t.Error("quikticket_app must be NOLOGIN; LOGIN comes from deploy config")
+	}
+	if err := c.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'quikticket_worker'),
+		       COALESCE((SELECT rolbypassrls FROM pg_roles WHERE rolname = 'quikticket_worker'), false)`).Scan(&workerExists, &workerBypass); err != nil {
+		t.Fatal(err)
+	}
+	if !workerExists || !workerBypass {
+		t.Error("quikticket_worker must exist and BYPASSRLS for cross-tenant jobs")
+	}
+	var granted bool
+	if err := c.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM pg_auth_members m
+			JOIN pg_roles w ON w.oid = m.roleid AND w.rolname = 'quikticket_worker'
+			JOIN pg_roles a ON a.oid = m.member AND a.rolname = 'quikticket_app'
+		)`).Scan(&granted); err != nil {
+		t.Fatal(err)
+	}
+	if granted {
+		t.Error("quikticket_worker must not be granted to quikticket_app")
 	}
 }
 

@@ -174,3 +174,148 @@ func TestTickGatesHourlyAutomations(t *testing.T) {
 		t.Fatalf("frequent job ran %d times, want every tick", got)
 	}
 }
+
+func TestHourlyJobsDoNotShareATimestamp(t *testing.T) {
+	cfg := &config.Config{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := New(cfg, nil, logger)
+	now := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
+	w.now = func() time.Time { return now }
+
+	var first, second atomic.Int32
+	w.Add(Job{Name: "a", Every: time.Hour, Run: func(context.Context) error {
+		first.Add(1)
+		return nil
+	}})
+	w.Add(Job{Name: "b", Every: time.Hour, Run: func(context.Context) error {
+		second.Add(1)
+		return nil
+	}})
+
+	if err := w.tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if first.Load() != 1 || second.Load() != 1 {
+		t.Fatalf("same tick ran hourly jobs %d and %d, want both", first.Load(), second.Load())
+	}
+	now = now.Add(time.Hour)
+	if err := w.tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if first.Load() != 2 || second.Load() != 2 {
+		t.Fatalf("after an hour jobs ran %d and %d, want 2 each", first.Load(), second.Load())
+	}
+}
+
+func TestShutdownDrainsInFlightJob(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Worker.Interval = time.Hour
+	cfg.Worker.JobTimeout = time.Second
+	cfg.Worker.DrainTimeout = time.Second
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := New(cfg, nil, logger)
+	w.acquireSession = func(context.Context) (advisoryLockSession, error) {
+		return &fakeAdvisoryLockSession{tryResult: true, held: true}, nil
+	}
+
+	started := make(chan struct{})
+	finished := make(chan struct{})
+	w.SetJobs(func(ctx context.Context) error {
+		close(started)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+			close(finished)
+			return nil
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("job never started")
+	}
+	cancel()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("in-flight job was cancelled instead of drained")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run returned %v, want context cancellation", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("worker did not stop after the drain")
+	}
+}
+
+func TestDeliveryLaneDoesNotBlockMainTick(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Worker.Interval = 5 * time.Millisecond
+	cfg.Worker.JobTimeout = 5 * time.Second
+	cfg.Worker.DrainTimeout = 2 * time.Second
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := New(cfg, nil, logger)
+	w.acquireSession = func(context.Context) (advisoryLockSession, error) {
+		return &fakeAdvisoryLockSession{tryResult: true, held: true}, nil
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var delivered atomic.Bool
+	w.Add(Job{Name: "notify.deliver", Lane: LaneDelivery, Run: func(ctx context.Context) error {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		delivered.Store(true)
+		return nil
+	}})
+	var mainRuns atomic.Int32
+	w.SetJobs(func(context.Context) error {
+		mainRuns.Add(1)
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("delivery lane never started")
+	}
+	deadline := time.After(2 * time.Second)
+	for mainRuns.Load() < 2 {
+		select {
+		case <-deadline:
+			t.Fatalf("main tick ran %d times while delivery was blocked", mainRuns.Load())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	if delivered.Load() {
+		t.Fatal("delivery finished while the test still held it")
+	}
+	close(release)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+}

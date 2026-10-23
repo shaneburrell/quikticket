@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/shaneburrell/quikticket/internal/config"
-	"github.com/shaneburrell/quikticket/internal/tickets"
 )
 
 func TestWorkerEntrypointsScheduleSameJobs(t *testing.T) {
@@ -17,10 +16,10 @@ func TestWorkerEntrypointsScheduleSameJobs(t *testing.T) {
 		t.Run(map[bool]string{false: "email disabled", true: "email enabled"}[emailEnabled], func(t *testing.T) {
 			cfg := &config.Config{}
 			cfg.EmailIn.Enabled = emailEnabled
-			ticketSvc := tickets.New(cfg, nil, logger)
+			core := newCoreServices(cfg, nil, logger)
 
-			serveNames := scheduledJobNames(serveWorkerJobList(cfg, nil, logger, ticketSvc))
-			commandNames := scheduledJobNames(commandWorkerJobList(cfg, nil, logger, ticketSvc))
+			serveNames := scheduledJobNames(serveWorkerJobList(cfg, nil, logger, core))
+			commandNames := scheduledJobNames(commandWorkerJobList(cfg, nil, logger, core))
 			if !slices.Equal(serveNames, commandNames) {
 				t.Fatalf("serve jobs %v differ from worker jobs %v", serveNames, commandNames)
 			}
@@ -36,7 +35,7 @@ func TestWorkerEntrypointsScheduleSameJobs(t *testing.T) {
 			if emailEnabled {
 				want = append(want, "emailin.poll")
 			}
-			want = append(want, "idempotency.prune", "audit.purge")
+			want = append(want, "idempotency.prune", "audit.purge", "retention.sweep")
 			if !slices.Equal(serveNames, want) {
 				t.Fatalf("scheduled jobs = %v, want %v", serveNames, want)
 			}

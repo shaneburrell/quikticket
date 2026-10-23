@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/shaneburrell/quikticket/internal/db"
 )
 
@@ -173,6 +176,31 @@ type TenantExport struct {
 // []byte and is decoded so bundles stay readable; binary that is not valid
 // UTF-8 is base64-marked rather than corrupted.
 func (r *ExportRoutes) ExportTenant(ctx context.Context, tenantID string) (*TenantExport, error) {
+	pool, ok := r.Q.(*pgxpool.Pool)
+	if !ok {
+		return r.exportTenant(ctx, r.Q, tenantID)
+	}
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("repo: export begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	out, err := r.exportTenant(ctx, tx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	commitCtx, cancel := db.CommitContext(ctx)
+	defer cancel()
+	if err := tx.Commit(commitCtx); err != nil {
+		return nil, fmt.Errorf("repo: export commit: %w", err)
+	}
+	return out, nil
+}
+
+func (r *ExportRoutes) exportTenant(ctx context.Context, q db.Querier, tenantID string) (*TenantExport, error) {
 	out := &TenantExport{
 		Tenant: map[string]any{},
 		Data:   map[string][]map[string]any{},
@@ -184,7 +212,7 @@ func (r *ExportRoutes) ExportTenant(ctx context.Context, tenantID string) (*Tena
 		Cap: exportCap,
 	}
 	var slug, name, prefix string
-	if err := r.Q.QueryRow(ctx,
+	if err := q.QueryRow(ctx,
 		`SELECT slug, name, ticket_prefix FROM tenants WHERE id = $1`, tenantID).
 		Scan(&slug, &name, &prefix); err != nil {
 		return nil, fmt.Errorf("repo: export tenant: %w", err)
@@ -192,7 +220,7 @@ func (r *ExportRoutes) ExportTenant(ctx context.Context, tenantID string) (*Tena
 	out.Tenant = map[string]any{"slug": slug, "name": name, "ticket_prefix": prefix}
 
 	for _, t := range exportTables {
-		rows, err := r.Q.Query(ctx, t.SQL, tenantID)
+		rows, err := q.Query(ctx, t.SQL, tenantID)
 		if err != nil {
 			return nil, fmt.Errorf("repo: export %s: %w", t.Key, err)
 		}

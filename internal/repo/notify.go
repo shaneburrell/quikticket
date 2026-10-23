@@ -359,11 +359,19 @@ func claimLeaseSQL(col string) string {
 // forward by claimLeaseSQL inside the claim, so a crash after the relay has
 // accepted the message cannot reclaim the row until the lease expires.
 // Senders are not safe to re-run inside that window.
+//
+// The extra second on the due check covers app-clock versus database-clock
+// skew. QueueEmail stamps next_attempt_at from the process clock, and a
+// database a few milliseconds behind would otherwise leave a "send now" row
+// unclaimed until the next poll. Quiet-hour and backoff schedules are much
+// longer than one second, so they stay deferred.
 func (r *Notify) ClaimEmails(ctx context.Context, limit int) ([]Delivery, error) {
 	rows, err := r.Q.Query(ctx, `
 		WITH picked AS (
 			SELECT d.id FROM notification_deliveries d
-			WHERE d.status = 'pending' AND d.next_attempt_at <= clock_timestamp() AND d.channel IN ('email','email_digest')
+			WHERE d.status = 'pending'
+			  AND d.next_attempt_at <= clock_timestamp() + interval '1 second'
+			  AND d.channel IN ('email','email_digest')
 			ORDER BY d.next_attempt_at
 			FOR UPDATE SKIP LOCKED
 			LIMIT $1
@@ -661,19 +669,27 @@ func (r *Notify) ClaimOutbox(ctx context.Context, limit int) ([]ClaimedEvent, er
 	// as duplicate ticket_commented rows and as drains that saw zero.
 	// The backoff doubles per attempt and caps at 30 min; FinishOutbox or a
 	// crash releases the row again (processed_at set, or retry later).
+	// Order by created_at, id — not available_at. A retry pushes available_at
+	// forward; once the event is due again it must still sit behind older
+	// events, and the outer ORDER BY keeps RETURNING in that same order.
 	rows, err := r.Q.Query(ctx, `
 		WITH picked AS (
 			SELECT e.id FROM outbox_events e
 			WHERE e.processed_at IS NULL AND e.available_at <= clock_timestamp()
-			ORDER BY e.available_at
+			ORDER BY e.created_at, e.id
 			FOR UPDATE SKIP LOCKED
 			LIMIT $1
+		),
+		updated AS (
+			UPDATE outbox_events e
+			SET attempts = e.attempts + 1,
+			    available_at = clock_timestamp() + LEAST(power(2, e.attempts)::int * interval '30 seconds', interval '30 minutes')
+			FROM picked WHERE e.id = picked.id
+			RETURNING e.id, e.tenant_id, e.aggregate_id, e.event_type, e.payload, e.attempts, e.created_at
 		)
-		UPDATE outbox_events e
-		SET attempts = e.attempts + 1,
-		    available_at = clock_timestamp() + LEAST(power(2, e.attempts)::int * interval '30 seconds', interval '30 minutes')
-		FROM picked WHERE e.id = picked.id
-		RETURNING e.id, e.tenant_id, e.aggregate_id, e.event_type, e.payload, e.attempts, e.created_at
+		SELECT id, tenant_id, aggregate_id, event_type, payload, attempts, created_at
+		FROM updated
+		ORDER BY created_at, id
 		`, limit)
 	if err != nil {
 		return nil, err

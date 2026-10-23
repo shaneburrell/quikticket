@@ -142,9 +142,11 @@ func serve(ctx context.Context, args []string) error {
 
 	metrics := httpapi.NewMetrics()
 	auth := authn.NewService(cfg, pool, logger)
-	ticketSvc := tickets.New(cfg, pool, logger)
-	routingSvc := routing.New(cfg, pool, logger)
-	slaSvc := sla.New(cfg, pool, logger, nil)
+	core := newCoreServices(cfg, pool, logger)
+	ticketSvc := core.tickets
+	routingSvc := core.routing
+	slaSvc := core.sla
+	auditSvc := core.audit
 	cmdbSvc := cmdb.New(cfg, pool, logger)
 	changeSvc := change.New(cfg, pool, logger)
 	problemSvc := problem.New(cfg, pool, logger)
@@ -156,11 +158,6 @@ func serve(ctx context.Context, args []string) error {
 	kbSvc.SetAI(aiSvc)
 	catalogSvc := catalog.New(cfg, pool, logger, ticketSvc, changeSvc)
 	notifySvc := notify.New(cfg, pool, logger)
-	auditSvc := audit.New(cfg, pool, logger)
-	ticketSvc.SetRouter(routingSvc)
-	ticketSvc.SetSLA(slaSvc)
-	ticketSvc.WithAudit(auditSvc)
-	slaSvc.WithAudit(auditSvc)
 	notifySvc.WithAudit(auditSvc)
 	aiSvc.SetTickets(ticketSvc)
 	srv := &httpapi.Server{
@@ -181,9 +178,12 @@ func serve(ctx context.Context, args []string) error {
 		Addr:              cfg.HTTPAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		// ReadTimeout and WriteTimeout stay 0. A non-zero write deadline
+		// kills SSE and MCP streams at 60s; the header timeout still bounds
+		// slow clients that never finish the request line.
+		ReadTimeout:  0,
+		WriteTimeout: 0,
+		IdleTimeout:  120 * time.Second,
 	}
 
 	errCh := make(chan error, 3)
@@ -207,10 +207,13 @@ func serve(ctx context.Context, args []string) error {
 		defer ms.Close()
 	}
 
+	var workerDone chan struct{}
 	if cfg.Worker.Enabled {
+		workerDone = make(chan struct{})
 		w := worker.New(cfg, pool, logger)
-		installWorkerJobs(w, serveWorkerJobList(cfg, pool, logger, ticketSvc))
+		installWorkerJobs(w, serveWorkerJobList(cfg, pool, logger, core))
 		go func() {
+			defer close(workerDone)
 			if err := w.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				errCh <- fmt.Errorf("worker: %w", err)
 			}
@@ -219,19 +222,40 @@ func serve(ctx context.Context, args []string) error {
 
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
+	drainFor := cfg.Worker.DrainTimeout + cfg.Worker.JobTimeout
+	if drainFor <= 0 {
+		drainFor = 90 * time.Second
+	}
 
 	select {
 	case err := <-errCh:
 		_ = httpSrv.Shutdown(shutdownCtx)
+		waitWorker(workerDone, drainFor)
 		return err
 	case <-ctx.Done():
 		logger.Info("shutdown signal received, draining")
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 			logger.Error("shutdown failed", "err", err)
+			waitWorker(workerDone, drainFor)
 			return err
 		}
+		waitWorker(workerDone, drainFor)
 		logger.Info("stopped cleanly")
 		return nil
+	}
+}
+
+// waitWorker blocks until the in-process worker finishes its drain, or until
+// d elapses. The pool must stay open for that whole window.
+func waitWorker(done <-chan struct{}, d time.Duration) {
+	if done == nil {
+		return
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
 	}
 }
 
@@ -250,79 +274,116 @@ func runWorker(ctx context.Context, args []string) error {
 		return err
 	}
 	w := worker.New(cfg, pool, logger)
-	installWorkerJobs(w, commandWorkerJobList(cfg, pool, logger, tickets.New(cfg, pool, logger)))
+	core := newCoreServices(cfg, pool, logger)
+	installWorkerJobs(w, commandWorkerJobList(cfg, pool, logger, core))
 	return w.Run(ctx)
 }
 
 type scheduledJob struct {
-	name string
-	run  func(context.Context) error
+	name    string
+	run     func(context.Context) error
+	every   time.Duration
+	timeout time.Duration
+	lane    worker.Lane
+}
+
+// coreServices is the ticket stack shared by HTTP and the worker. Email and
+// alert-driven creates go through this service, so both processes install
+// the router, SLA hook, and audit trail before any job runs.
+type coreServices struct {
+	tickets *tickets.Service
+	routing *routing.Service
+	sla     *sla.Service
+	audit   *audit.Service
+}
+
+func newCoreServices(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger) coreServices {
+	c := coreServices{
+		tickets: tickets.New(cfg, pool, logger),
+		routing: routing.New(cfg, pool, logger),
+		sla:     sla.New(cfg, pool, logger, nil),
+		audit:   audit.New(cfg, pool, logger),
+	}
+	c.tickets.SetRouter(c.routing)
+	c.tickets.SetSLA(c.sla)
+	c.tickets.WithAudit(c.audit)
+	c.sla.WithAudit(c.audit)
+	return c
 }
 
 // serveWorkerJobList and commandWorkerJobList name the two entrypoint seams
 // explicitly so parity is regression-testable. Both delegate to the same
 // construction path; a process holding the shared advisory lock must always
 // run the same work regardless of which command started it.
-func serveWorkerJobList(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger, ticketSvc *tickets.Service) []scheduledJob {
-	return buildWorkerJobList(cfg, pool, logger, ticketSvc)
+func serveWorkerJobList(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger, core coreServices) []scheduledJob {
+	return buildWorkerJobList(cfg, pool, logger, core)
 }
 
-func commandWorkerJobList(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger, ticketSvc *tickets.Service) []scheduledJob {
-	return buildWorkerJobList(cfg, pool, logger, ticketSvc)
+func commandWorkerJobList(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger, core coreServices) []scheduledJob {
+	return buildWorkerJobList(cfg, pool, logger, core)
 }
 
-func buildWorkerJobList(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger, ticketSvc *tickets.Service) []scheduledJob {
+func buildWorkerJobList(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger, core coreServices) []scheduledJob {
 	consumer := notify.NewConsumer(cfg, pool, logger)
-	slaSvc := sla.New(cfg, pool, logger, nil)
 	changeSvc := change.New(cfg, pool, logger)
-	routingSvc := routing.New(cfg, pool, logger)
 	aiSvc := ai.New(cfg, pool, logger)
 	jobs := []scheduledJob{
 		{name: "notify.consume", run: consumer.ConsumeOnce},
-		{name: "notify.deliver", run: consumer.DeliverOnce},
-		{name: "sla.tick", run: slaSvc.TickOnce},
+		{name: "notify.deliver", run: consumer.DeliverOnce, lane: worker.LaneDelivery},
+		{name: "sla.tick", run: core.sla.TickOnce},
 		{name: "change.tick", run: changeSvc.TickOnce},
-		{name: "automations.tick", run: routingSvc.RunScheduledAutomations},
+		{name: "automations.tick", run: core.routing.RunScheduledAutomations, every: time.Hour},
 		{name: "ai.embed", run: aiSvc.EmbedOnce},
 	}
 	if cfg.EmailIn.Enabled {
 		// The mailbox sweep runs under the worker's leadership lock, so
 		// exactly one replica ever reads the inbox; it self-throttles to
-		// QUIK_EMAILIN_POLL_INTERVAL.
-		emailSvc := emailin.New(cfg, pool, logger, ticketSvc)
-		jobs = append(jobs, scheduledJob{name: "emailin.poll", run: emailSvc.PollOnce})
+		// QUIK_EMAILIN_POLL_INTERVAL. Its own loop means a stuck IMAP
+		// server cannot stop the SLA tick.
+		emailSvc := emailin.New(cfg, pool, logger, core.tickets)
+		jobs = append(jobs, scheduledJob{name: "emailin.poll", run: emailSvc.PollOnce, lane: worker.LaneIMAP})
 	}
 	jobs = append(jobs,
-		scheduledJob{name: "idempotency.prune", run: func(ctx context.Context) error {
-			_, err := repo.NewHardening(pool).IdempotencyPrune(ctx, 24*time.Hour)
+		scheduledJob{name: "idempotency.prune", every: time.Hour, run: func(ctx context.Context) error {
+			_, err := repo.NewHardening(pool).IdempotencyPrune(ctx, cfg.Retention.Idempotency)
 			return err
 		}},
-		scheduledJob{name: "audit.purge", run: auditPurgeJob(audit.New(cfg, pool, logger))},
+		scheduledJob{name: "audit.purge", every: time.Hour, run: func(ctx context.Context) error {
+			_, err := core.audit.Purge(ctx)
+			return err
+		}},
+		scheduledJob{name: "retention.sweep", every: time.Hour, run: func(ctx context.Context) error {
+			return repo.NewRetention(pool).Sweep(ctx, retentionPolicy(cfg))
+		}},
 	)
 	return jobs
 }
 
-func installWorkerJobs(w *worker.Worker, jobs []scheduledJob) {
-	runs := make([]func(context.Context) error, 0, len(jobs))
-	for _, job := range jobs {
-		runs = append(runs, job.run)
+func retentionPolicy(cfg *config.Config) repo.RetentionPolicy {
+	return repo.RetentionPolicy{
+		Batch:                  cfg.Retention.Batch,
+		Outbox:                 cfg.Retention.Outbox,
+		Notifications:          cfg.Retention.Notifications,
+		NotificationDeliveries: cfg.Retention.NotificationDeliveries,
+		WebhookDeliveries:      cfg.Retention.WebhookDeliveries,
+		Sessions:               cfg.Retention.Sessions,
+		MCPToolCalls:           cfg.Retention.MCPToolCalls,
+		RuleExecutions:         cfg.Retention.RuleExecutions,
+		AutomationRuns:         cfg.Retention.AutomationRuns,
+		KBViews:                cfg.Retention.KBViews,
+		EmailIngestions:        cfg.Retention.EmailIngestions,
 	}
-	w.SetJobs(runs...)
 }
 
-// auditPurgeJob wraps retention into a worker job. Worker ticks run every
-// few seconds; purging that often is pointless, so the job self-throttles to
-// hourly. Purge is a no-op when retention is "keep forever" or nothing aged
-// out, making the idle cost one cheap query per hour.
-func auditPurgeJob(svc *audit.Service) func(context.Context) error {
-	var last time.Time
-	return func(ctx context.Context) error {
-		if time.Since(last) < time.Hour {
-			return nil
-		}
-		last = time.Now()
-		_, err := svc.Purge(ctx)
-		return err
+func installWorkerJobs(w *worker.Worker, jobs []scheduledJob) {
+	for _, job := range jobs {
+		w.Add(worker.Job{
+			Name:    job.name,
+			Run:     job.run,
+			Every:   job.every,
+			Timeout: job.timeout,
+			Lane:    job.lane,
+		})
 	}
 }
 

@@ -3,10 +3,22 @@ package db
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// CommitTimeout bounds the detached commit used after request work succeeds.
+// The caller's context may already be cancelled because the client hung up;
+// the commit must not depend on that context.
+const CommitTimeout = 10 * time.Second
+
+// CommitContext is a short context that survives cancellation of ctx so a
+// finished transaction can still commit.
+func CommitContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), CommitTimeout)
+}
 
 var errNoPool = errors.New("db: no pool available")
 
@@ -38,7 +50,9 @@ func RunInTx(ctx context.Context, pool *pgxpool.Pool, fn func(q Querier) error) 
 	if err := fn(tx); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	commitCtx, cancel := CommitContext(ctx)
+	defer cancel()
+	return tx.Commit(commitCtx)
 }
 
 // QuerierFrom returns the transaction bound to ctx when one exists, otherwise the pool.
@@ -86,5 +100,7 @@ func RunInTenantTx(ctx context.Context, pool *pgxpool.Pool, tenantID string, fn 
 	if err := fn(txCtx, tx); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	commitCtx, cancel := CommitContext(ctx)
+	defer cancel()
+	return tx.Commit(commitCtx)
 }

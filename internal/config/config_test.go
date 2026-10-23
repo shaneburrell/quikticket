@@ -56,6 +56,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.MCP.MaxReqSizeBytes <= 0 {
 		t.Error("MCP max request size must be positive")
 	}
+	if !cfg.AutoMigrate {
+		t.Error("AutoMigrate should default on in dev")
+	}
+	if cfg.StatementTimeout.Seconds() != 60 || cfg.IdleInTxTimeout.Seconds() != 60 {
+		t.Errorf("db timeouts = %s / %s, want 60s / 60s", cfg.StatementTimeout, cfg.IdleInTxTimeout)
+	}
 }
 
 func TestLoadRequiresDatabase(t *testing.T) {
@@ -97,6 +103,9 @@ func TestLoadProductionGuards(t *testing.T) {
 		}
 		if !cfg.Security.CookieSecure {
 			t.Error("CookieSecure should be true")
+		}
+		if cfg.AutoMigrate {
+			t.Error("AutoMigrate should default off outside dev")
 		}
 	})
 
