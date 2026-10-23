@@ -449,6 +449,16 @@ func TestAlertDeduplicationAutoResolveAndPortalAffected(t *testing.T) {
 	if out1.TicketID == "" || out1.TicketNumber == "" || out1.Occurrences != 1 || out1.Status != "firing" {
 		t.Fatalf("expected new ticket created on first firing alert, got %+v", out1)
 	}
+	var createdEvents int
+	if err := e.pool.QueryRow(context.Background(), `
+		SELECT count(*) FROM outbox_events
+		WHERE tenant_id = $1::uuid AND aggregate_id = $2 AND event_type = 'ticket.created'`,
+		e.tenantID, out1.TicketID).Scan(&createdEvents); err != nil {
+		t.Fatal(err)
+	}
+	if createdEvents != 1 {
+		t.Fatalf("alert incident must be created through tickets.Service (ticket.created=%d)", createdEvents)
+	}
 
 	// 2. Duplicate firing alert with same fingerprint -> deduplicates onto same ticket
 	out2, err := e.problem.IngestAlert(ctx, AlertIngestInput{
@@ -528,6 +538,46 @@ func TestAlertDeduplicationAutoResolveAndPortalAffected(t *testing.T) {
 	}
 	if len(status.Incidents) != 1 || !status.Incidents[0].ViewerAffected || status.Incidents[0].AffectedCount != 1 {
 		t.Fatalf("unexpected PortalStatus incidents: %+v", status.Incidents)
+	}
+}
+
+func TestAlertFlapReopensRecentIncident(t *testing.T) {
+	e := newEnv(t)
+	ctx := e.as("admin")
+	fire := AlertIngestInput{
+		Fingerprint: "flap-cpu", Source: "prometheus", Severity: "high",
+		Title: "CPU flap", Status: "firing",
+	}
+	first, err := e.problem.IngestAlert(ctx, fire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.problem.IngestAlert(ctx, AlertIngestInput{Fingerprint: "flap-cpu", Status: "resolved"}); err != nil {
+		t.Fatal(err)
+	}
+	again, err := e.problem.IngestAlert(ctx, fire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.TicketID != first.TicketID {
+		t.Fatalf("flap created a new incident: first %s again %s", first.TicketID, again.TicketID)
+	}
+	if again.Occurrences < 2 {
+		t.Fatalf("occurrences: %+v", again)
+	}
+	var category string
+	var tickets int
+	if err := e.pool.QueryRow(context.Background(), `
+		SELECT st.category,
+		       (SELECT count(*) FROM tickets WHERE tenant_id = $1::uuid AND tags && ARRAY['auto-alert']::text[])
+		FROM tickets t
+		JOIN ticket_statuses st ON st.tenant_id = t.tenant_id AND st.ticket_type_id = t.ticket_type_id AND st.name = t.status
+		WHERE t.tenant_id = $1::uuid AND t.id = $2::uuid`,
+		e.tenantID, first.TicketID).Scan(&category, &tickets); err != nil {
+		t.Fatal(err)
+	}
+	if category != "open" || tickets != 1 {
+		t.Fatalf("reopened category %q tickets %d", category, tickets)
 	}
 }
 

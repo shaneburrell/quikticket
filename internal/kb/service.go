@@ -19,6 +19,7 @@ import (
 
 	"github.com/shaneburrell/quikticket/internal/ai"
 	"github.com/shaneburrell/quikticket/internal/authz"
+	"github.com/shaneburrell/quikticket/internal/clock"
 	"github.com/shaneburrell/quikticket/internal/config"
 	"github.com/shaneburrell/quikticket/internal/db"
 	"github.com/shaneburrell/quikticket/internal/features"
@@ -43,10 +44,23 @@ type Service struct {
 	pool   *pgxpool.Pool
 	logger *slog.Logger
 	ai     Semantic
+	clk    clock.Clock
 }
 
 func New(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger) *Service {
-	return &Service{cfg: cfg, pool: pool, logger: logger}
+	return &Service{cfg: cfg, pool: pool, logger: logger, clk: clock.Real{}}
+}
+
+func (s *Service) WithClock(c clock.Clock) *Service {
+	s.clk = c
+	return s
+}
+
+func (s *Service) now() time.Time {
+	if s.clk == nil {
+		return clock.Real{}.Now()
+	}
+	return s.clk.Now()
 }
 
 // SetAI wires the optional semantic layer (CLI does this when ai exists).
@@ -228,6 +242,9 @@ func (s *Service) UpdateArticle(ctx context.Context, ref string, in ArticleInput
 		}
 		if contentChanged {
 			sets["version"] = cur.Version + 1
+			if cur.State == "published" || cur.State == "approved" {
+				sets["state"] = "in_review"
+			}
 		}
 		out, err = r.UpdateArticle(ctx, a.TenantID, cur.ID, sets)
 		if err != nil {
@@ -286,7 +303,7 @@ func (s *Service) Transition(ctx context.Context, ref, to string) (repo.KBArticl
 		}
 		sets := map[string]any{"state": to}
 		if to == "published" {
-			sets["published_at"] = time.Now().UTC()
+			sets["published_at"] = s.now()
 		}
 		out, err = r.UpdateArticle(ctx, a.TenantID, cur.ID, sets)
 		return err

@@ -58,6 +58,14 @@ func scanOncall(row interface{ Scan(...any) error }) (OncallShift, error) {
 // ResolveUser accepts a user id or email within the tenant and returns the
 // id plus a display name. Membership is required: an account that is not in
 // this tenant cannot hold this tenant's phone.
+// TenantTimezone is the IANA zone stored on the tenant. An empty value means
+// the caller should keep UTC.
+func (r *OncallRoutes) TenantTimezone(ctx context.Context, tenantID string) (string, error) {
+	var tz string
+	err := r.Q.QueryRow(ctx, `SELECT timezone FROM tenants WHERE id = $1::uuid`, tenantID).Scan(&tz)
+	return tz, err
+}
+
 func (r *OncallRoutes) ResolveUser(ctx context.Context, tenantID, ref string) (string, string, error) {
 	var id, name string
 	err := r.Q.QueryRow(ctx, `
@@ -115,7 +123,7 @@ func (r *OncallRoutes) ListOncall(ctx context.Context, tenantID, groupID string,
 	rows, err := r.Q.Query(ctx, `SELECT `+oncallCols+oncallFrom+`
 		WHERE s.tenant_id = $1 AND s.starts_at < $3 AND s.ends_at > $2
 		  AND ($4::uuid IS NULL OR s.group_id = $4::uuid)
-		ORDER BY s.starts_at, (s.kind = 'override') DESC`,
+		ORDER BY s.starts_at, (s.kind = 'override') DESC LIMIT 200`,
 		tenantID, from, to, gid)
 	if err != nil {
 		return nil, err

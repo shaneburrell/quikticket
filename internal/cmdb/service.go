@@ -60,6 +60,18 @@ func (s *Service) repo(ctx context.Context) *repo.CMDBRoutes {
 	return repo.NewCMDB(db.QuerierFrom(ctx, s.pool))
 }
 
+// inTenant runs a write under the caller's tenant so RLS WITH CHECK sees
+// app.tenant_id. A transaction already on ctx is joined.
+func (s *Service) inTenant(ctx context.Context, fn func(context.Context) error) error {
+	a, err := actorFrom(ctx)
+	if err != nil {
+		return err
+	}
+	return db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, _ db.Querier) error {
+		return fn(ctx)
+	})
+}
+
 func actorFrom(ctx context.Context) (tenant.Actor, error) {
 	a, ok := tenant.FromContext(ctx)
 	if !ok {
@@ -123,10 +135,16 @@ func (s *Service) UpsertType(ctx context.Context, name string, in TypeInput) (st
 	if in.IsActive != nil {
 		active = *in.IsActive
 	}
-	return s.repo(ctx).UpsertCIType(ctx, a.TenantID, repo.CIType{
-		Name: name, Class: in.Class, Description: in.Description,
-		Attributes: in.Attributes, IsActive: active,
+	var id string
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		var e error
+		id, e = s.repo(ctx).UpsertCIType(ctx, a.TenantID, repo.CIType{
+			Name: name, Class: in.Class, Description: in.Description,
+			Attributes: in.Attributes, IsActive: active,
+		})
+		return e
 	})
+	return id, err
 }
 
 func (s *Service) DeleteType(ctx context.Context, id string) error {
@@ -140,7 +158,9 @@ func (s *Service) DeleteType(ctx context.Context, id string) error {
 	if err := ensureIDShape(id, repo.ErrCITypeNotFound); err != nil {
 		return err
 	}
-	err = s.repo(ctx).DeleteCIType(ctx, a.TenantID, id)
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		return s.repo(ctx).DeleteCIType(ctx, a.TenantID, id)
+	})
 	return notFound(err)
 }
 
@@ -237,10 +257,15 @@ func (s *Service) Create(ctx context.Context, name string, in CIInput) (string, 
 		UseStatus: orStr(in.UseStatus, "live"), Criticality: orStr(in.Criticality, "unknown"),
 		Description: deref(in.Description), Attributes: in.Attributes,
 		Location: deref(in.Location), OwnerID: uuidPtr(in.OwnerID), SupportGroup: deref(in.SupportGroup)}
-	id, err := s.repo(ctx).CreateCI(ctx, a.TenantID, ci, ct.ID)
-	if errors.Is(err, repo.ErrCIExists) {
-		return "", fmt.Errorf("cmdb: name or sys_id already used: %w", ErrInvalid)
-	}
+	var id string
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		var e error
+		id, e = s.repo(ctx).CreateCI(ctx, a.TenantID, ci, ct.ID)
+		if errors.Is(e, repo.ErrCIExists) {
+			return fmt.Errorf("cmdb: name or sys_id already used: %w", ErrInvalid)
+		}
+		return e
+	})
 	return id, err
 }
 
@@ -295,10 +320,15 @@ func (s *Service) Update(ctx context.Context, ref string, in CIInput) (repo.CI, 
 	if in.SupportGroup != nil {
 		sets["support_group"] = nilIfEmpty(*in.SupportGroup)
 	}
-	upd, err := s.repo(ctx).UpdateCI(ctx, a.TenantID, cur.ID, sets)
-	if errors.Is(err, repo.ErrCIExists) {
-		return repo.CI{}, fmt.Errorf("cmdb: name or sys_id already used: %w", ErrInvalid)
-	}
+	var upd repo.CI
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		var e error
+		upd, e = s.repo(ctx).UpdateCI(ctx, a.TenantID, cur.ID, sets)
+		if errors.Is(e, repo.ErrCIExists) {
+			return fmt.Errorf("cmdb: name or sys_id already used: %w", ErrInvalid)
+		}
+		return e
+	})
 	return upd, notFound(err)
 }
 
@@ -314,7 +344,10 @@ func (s *Service) Delete(ctx context.Context, ref string) error {
 	if err != nil {
 		return notFound(err)
 	}
-	return notFound(s.repo(ctx).DeleteCI(ctx, a.TenantID, cur.ID))
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		return s.repo(ctx).DeleteCI(ctx, a.TenantID, cur.ID)
+	})
+	return notFound(err)
 }
 
 // Merge folds one CI into another — the duplicate-merge tool.
@@ -428,28 +461,33 @@ func (s *Service) AddRelationship(ctx context.Context, in RelationshipInput) (st
 	if !oneOf(in.Relation, relations) {
 		return "", fmt.Errorf("cmdb: relation must be one of %s: %w", strings.Join(relations, "|"), ErrInvalid)
 	}
-	r := s.repo(ctx)
-	src, err := r.GetCI(ctx, a.TenantID, in.Source)
-	if err != nil {
-		return "", fmt.Errorf("cmdb: source %q: %w", in.Source, ErrNotFound)
-	}
-	tgt, err := r.GetCI(ctx, a.TenantID, in.Target)
-	if err != nil {
-		return "", fmt.Errorf("cmdb: target %q: %w", in.Target, ErrNotFound)
-	}
-	if src.ID == tgt.ID {
-		return "", fmt.Errorf("cmdb: a CI cannot relate to itself: %w", ErrInvalid)
-	}
-	if hardSet[in.Relation] {
-		loop, err := r.CISPathExists(ctx, a.TenantID, tgt.ID, src.ID)
+	var id string
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		r := s.repo(ctx)
+		src, err := r.GetCI(ctx, a.TenantID, in.Source)
 		if err != nil {
-			return "", err
+			return fmt.Errorf("cmdb: source %q: %w", in.Source, ErrNotFound)
 		}
-		if loop {
-			return "", fmt.Errorf("cmdb: %s already (transitively) depends on %s: %w", tgt.Name, src.Name, ErrCycle)
+		tgt, err := r.GetCI(ctx, a.TenantID, in.Target)
+		if err != nil {
+			return fmt.Errorf("cmdb: target %q: %w", in.Target, ErrNotFound)
 		}
-	}
-	return r.CreateRelationship(ctx, a.TenantID, src.ID, tgt.ID, in.Relation, in.Notes)
+		if src.ID == tgt.ID {
+			return fmt.Errorf("cmdb: a CI cannot relate to itself: %w", ErrInvalid)
+		}
+		if hardSet[in.Relation] {
+			loop, err := r.CISPathExists(ctx, a.TenantID, tgt.ID, src.ID)
+			if err != nil {
+				return err
+			}
+			if loop {
+				return fmt.Errorf("cmdb: %s already (transitively) depends on %s: %w", tgt.Name, src.Name, ErrCycle)
+			}
+		}
+		id, err = r.CreateRelationship(ctx, a.TenantID, src.ID, tgt.ID, in.Relation, in.Notes)
+		return err
+	})
+	return id, err
 }
 
 func (s *Service) DeleteRelationship(ctx context.Context, id string) error {
@@ -463,7 +501,10 @@ func (s *Service) DeleteRelationship(ctx context.Context, id string) error {
 	if err := ensureIDShape(id, repo.ErrRelNotFound); err != nil {
 		return err
 	}
-	return notFound(s.repo(ctx).DeleteRelationship(ctx, a.TenantID, id))
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		return s.repo(ctx).DeleteRelationship(ctx, a.TenantID, id)
+	})
+	return notFound(err)
 }
 
 // Impact answers "what breaks if this CI dies" (direction=impacts),
@@ -603,29 +644,34 @@ func (s *Service) UpsertService(ctx context.Context, name string, in ServiceInpu
 			return "", err
 		}
 	}
-	r := s.repo(ctx)
-	ci, err := r.GetCI(ctx, a.TenantID, in.CI)
-	if err != nil {
-		return "", fmt.Errorf("cmdb: unknown ci %q: %w", in.CI, ErrInvalid)
-	}
-	var slaID *string
-	if strings.TrimSpace(in.SLAPolicy) != "" {
-		pol, err := repo.NewSLA(db.QuerierFrom(ctx, s.pool)).GetPolicyByName(ctx, a.TenantID, in.SLAPolicy)
+	var id string
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		r := s.repo(ctx)
+		ci, err := r.GetCI(ctx, a.TenantID, in.CI)
 		if err != nil {
-			return "", fmt.Errorf("cmdb: unknown sla policy %q: %w", in.SLAPolicy, ErrInvalid)
+			return fmt.Errorf("cmdb: unknown ci %q: %w", in.CI, ErrInvalid)
 		}
-		slaID = &pol.ID
-	}
-	active := true
-	if in.IsActive != nil {
-		active = *in.IsActive
-	}
-	crit := orStr2(in.Criticality, "unknown")
-	return r.UpsertBusinessService(ctx, a.TenantID, repo.BusinessService{
-		Name: name, Description: in.Description, CIID: ci.ID, Criticality: crit,
-		OwnerID: uuidPtr(in.OwnerID), HealthStatus: health, StatusNote: strings.TrimSpace(in.StatusNote),
-		IsActive: active,
-	}, slaID)
+		var slaID *string
+		if strings.TrimSpace(in.SLAPolicy) != "" {
+			pol, err := repo.NewSLA(db.QuerierFrom(ctx, s.pool)).GetPolicyByName(ctx, a.TenantID, in.SLAPolicy)
+			if err != nil {
+				return fmt.Errorf("cmdb: unknown sla policy %q: %w", in.SLAPolicy, ErrInvalid)
+			}
+			slaID = &pol.ID
+		}
+		active := true
+		if in.IsActive != nil {
+			active = *in.IsActive
+		}
+		crit := orStr2(in.Criticality, "unknown")
+		id, err = r.UpsertBusinessService(ctx, a.TenantID, repo.BusinessService{
+			Name: name, Description: in.Description, CIID: ci.ID, Criticality: crit,
+			OwnerID: uuidPtr(in.OwnerID), HealthStatus: health, StatusNote: strings.TrimSpace(in.StatusNote),
+			IsActive: active,
+		}, slaID)
+		return err
+	})
+	return id, err
 }
 
 func (s *Service) DeleteService(ctx context.Context, id string) error {
@@ -639,7 +685,10 @@ func (s *Service) DeleteService(ctx context.Context, id string) error {
 	if err := ensureIDShape(id, repo.ErrSvcNotFound); err != nil {
 		return err
 	}
-	return notFound(s.repo(ctx).DeleteBusinessService(ctx, a.TenantID, id))
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		return s.repo(ctx).DeleteBusinessService(ctx, a.TenantID, id)
+	})
+	return notFound(err)
 }
 
 // --- maintenance windows -------------------------------------------------------------------
@@ -683,19 +732,25 @@ func (s *Service) UpsertWindow(ctx context.Context, name string, in WindowInput)
 	if kind != "planned" && kind != "emergency" {
 		return "", fmt.Errorf("cmdb: window kind must be planned|emergency: %w", ErrInvalid)
 	}
-	r := s.repo(ctx)
-	ids := []string{}
-	for _, ref := range in.CIs {
-		ci, err := r.GetCI(ctx, a.TenantID, ref)
-		if err != nil {
-			return "", fmt.Errorf("cmdb: unknown ci %q: %w", ref, ErrInvalid)
+	var id string
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		r := s.repo(ctx)
+		ids := []string{}
+		for _, ref := range in.CIs {
+			ci, err := r.GetCI(ctx, a.TenantID, ref)
+			if err != nil {
+				return fmt.Errorf("cmdb: unknown ci %q: %w", ref, ErrInvalid)
+			}
+			ids = append(ids, ci.ID)
 		}
-		ids = append(ids, ci.ID)
-	}
-	return r.UpsertMaintenanceWindow(ctx, a.TenantID, repo.MaintenanceWindow{
-		Name: name, Description: in.Description, Kind: kind,
-		StartAt: in.StartAt, EndAt: in.EndAt, CIIDs: ids,
+		var e error
+		id, e = r.UpsertMaintenanceWindow(ctx, a.TenantID, repo.MaintenanceWindow{
+			Name: name, Description: in.Description, Kind: kind,
+			StartAt: in.StartAt, EndAt: in.EndAt, CIIDs: ids,
+		})
+		return e
 	})
+	return id, err
 }
 
 func (s *Service) DeleteWindow(ctx context.Context, id string) error {
@@ -709,7 +764,10 @@ func (s *Service) DeleteWindow(ctx context.Context, id string) error {
 	if err := ensureIDShape(id, repo.ErrWindowNotFound); err != nil {
 		return err
 	}
-	return notFound(s.repo(ctx).DeleteMaintenanceWindow(ctx, a.TenantID, id))
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		return s.repo(ctx).DeleteMaintenanceWindow(ctx, a.TenantID, id)
+	})
+	return notFound(err)
 }
 
 // ActiveWindows answers "what maintenance shadows this CI right now?" —
@@ -854,7 +912,10 @@ func (s *Service) DeleteAsset(ctx context.Context, id string) error {
 	if err := ensureIDShape(id, repo.ErrAssetNotFound); err != nil {
 		return err
 	}
-	return notFound(s.repo(ctx).DeleteAsset(ctx, a.TenantID, id))
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		return s.repo(ctx).DeleteAsset(ctx, a.TenantID, id)
+	})
+	return notFound(err)
 }
 
 // AssetCheckoutInput is the payload for checking out an asset to a user.
@@ -1034,11 +1095,17 @@ func (s *Service) UpsertContract(ctx context.Context, number string, in Contract
 	if strings.TrimSpace(in.OwnerID) != "" {
 		owner = &in.OwnerID
 	}
-	return s.repo(ctx).UpsertContract(ctx, a.TenantID, repo.Contract{
-		Number: number, Title: in.Title, Vendor: in.Vendor, Kind: kind,
-		StartDate: start, EndDate: end, Value: in.Value, AutoRenew: in.AutoRenew,
-		OwnerID: owner, Notes: in.Notes,
+	var id string
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		var e error
+		id, e = s.repo(ctx).UpsertContract(ctx, a.TenantID, repo.Contract{
+			Number: number, Title: in.Title, Vendor: in.Vendor, Kind: kind,
+			StartDate: start, EndDate: end, Value: in.Value, AutoRenew: in.AutoRenew,
+			OwnerID: owner, Notes: in.Notes,
+		})
+		return e
 	})
+	return id, err
 }
 
 func (s *Service) DeleteContract(ctx context.Context, id string) error {
@@ -1052,7 +1119,10 @@ func (s *Service) DeleteContract(ctx context.Context, id string) error {
 	if err := ensureIDShape(id, repo.ErrContractNotFound); err != nil {
 		return err
 	}
-	return notFound(s.repo(ctx).DeleteContract(ctx, a.TenantID, id))
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		return s.repo(ctx).DeleteContract(ctx, a.TenantID, id)
+	})
+	return notFound(err)
 }
 
 func (s *Service) ListLicenses(ctx context.Context) ([]repo.License, error) {
@@ -1124,11 +1194,17 @@ func (s *Service) UpsertLicense(ctx context.Context, name string, in LicenseInpu
 			return "", fmt.Errorf("cmdb: unknown contract %q: %w", in.Contract, ErrInvalid)
 		}
 	}
-	return s.repo(ctx).UpsertLicense(ctx, a.TenantID, repo.License{
-		Name: name, Publisher: in.Publisher, PartNumber: in.PartNumber, Kind: kind,
-		Seats: seats, UsedSeats: in.UsedSeats, ExpiryDate: expiry, Cost: in.Cost,
-		ContractID: deref(contractID), Notes: in.Notes,
+	var id string
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		var e error
+		id, e = s.repo(ctx).UpsertLicense(ctx, a.TenantID, repo.License{
+			Name: name, Publisher: in.Publisher, PartNumber: in.PartNumber, Kind: kind,
+			Seats: seats, UsedSeats: in.UsedSeats, ExpiryDate: expiry, Cost: in.Cost,
+			ContractID: deref(contractID), Notes: in.Notes,
+		})
+		return e
 	})
+	return id, err
 }
 
 func (s *Service) DeleteLicense(ctx context.Context, id string) error {
@@ -1142,7 +1218,10 @@ func (s *Service) DeleteLicense(ctx context.Context, id string) error {
 	if err := ensureIDShape(id, repo.ErrLicenseNotFound); err != nil {
 		return err
 	}
-	return notFound(s.repo(ctx).DeleteLicense(ctx, a.TenantID, id))
+	err = s.inTenant(ctx, func(ctx context.Context) error {
+		return s.repo(ctx).DeleteLicense(ctx, a.TenantID, id)
+	})
+	return notFound(err)
 }
 
 // --- discovery -----------------------------------------------------------------------------
@@ -1250,7 +1329,12 @@ func (s *Service) SubmitInventory(ctx context.Context, items []InventoryItem) (*
 		ci := repo.CI{SysID: sysID, Name: strings.TrimSpace(it.Name), Description: it.Description,
 			Status: status, UseStatus: "live", Criticality: crit, Attributes: it.Attributes,
 			Location: it.Location, SupportGroup: it.SupportGroup}
-		_, inserted, err := r.UpsertCIDiscovery(ctx, a.TenantID, ci, explicitType, fallbackType)
+		var inserted bool
+		err := s.inTenant(ctx, func(ctx context.Context) error {
+			var e error
+			_, inserted, e = s.repo(ctx).UpsertCIDiscovery(ctx, a.TenantID, ci, explicitType, fallbackType)
+			return e
+		})
 		if err != nil {
 			msg := err.Error()
 			if errors.Is(err, repo.ErrCIExists) {
@@ -1317,7 +1401,9 @@ func (s *Service) LinkTicket(ctx context.Context, ticketRef, ciRef string) error
 	if err != nil {
 		return notFound(err)
 	}
-	return s.repo(ctx).LinkTicketCI(ctx, a.TenantID, tkt.ID, ci.ID)
+	return s.inTenant(ctx, func(ctx context.Context) error {
+		return s.repo(ctx).LinkTicketCI(ctx, a.TenantID, tkt.ID, ci.ID)
+	})
 }
 
 func (s *Service) UnlinkTicket(ctx context.Context, ticketRef, ciRef string) error {
@@ -1336,7 +1422,9 @@ func (s *Service) UnlinkTicket(ctx context.Context, ticketRef, ciRef string) err
 	if err != nil {
 		return notFound(err)
 	}
-	return s.repo(ctx).UnlinkTicketCI(ctx, a.TenantID, tkt.ID, ci.ID)
+	return s.inTenant(ctx, func(ctx context.Context) error {
+		return s.repo(ctx).UnlinkTicketCI(ctx, a.TenantID, tkt.ID, ci.ID)
+	})
 }
 
 // CITickets shows the incident history hanging off a CI.

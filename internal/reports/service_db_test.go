@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/shaneburrell/quikticket/internal/authz"
+	"github.com/shaneburrell/quikticket/internal/clock"
 	"github.com/shaneburrell/quikticket/internal/config"
 	"github.com/shaneburrell/quikticket/internal/db"
 	"github.com/shaneburrell/quikticket/internal/repo"
@@ -113,7 +114,7 @@ func TestSummaryAuthz(t *testing.T) {
 func TestSummaryEmptyTenant(t *testing.T) {
 	e := newEnv(t)
 	fixed := time.Date(2026, 10, 12, 9, 0, 0, 0, time.UTC)
-	e.svc.WithClock(func() time.Time { return fixed })
+	e.svc.WithClock(clock.Fixed{T: fixed})
 
 	s, err := e.svc.Summary(e.as("admin"), 0) // default 30 days
 	if err != nil {
@@ -141,7 +142,7 @@ func TestSummaryEmptyTenant(t *testing.T) {
 func TestSummaryCountsTickets(t *testing.T) {
 	e := newEnv(t)
 	now := time.Date(2026, 10, 12, 9, 0, 0, 0, time.UTC)
-	e.svc.WithClock(func() time.Time { return now })
+	e.svc.WithClock(clock.Fixed{T: now})
 
 	ctx := e.as("agent")
 	for i := 0; i < 3; i++ {
@@ -161,5 +162,15 @@ func TestSummaryCountsTickets(t *testing.T) {
 	}
 	if s.Backlog["high"] != 3 {
 		t.Fatalf("backlog by priority: %v", s.Backlog)
+	}
+}
+
+// A failed aggregate must not look like an empty tenant.
+func TestSummaryReturnsQueryError(t *testing.T) {
+	e := newEnv(t)
+	ctx, cancel := context.WithCancel(e.as("admin"))
+	cancel()
+	if _, err := e.svc.Summary(ctx, 7); err == nil {
+		t.Fatal("canceled query must surface an error, not a zero summary")
 	}
 }

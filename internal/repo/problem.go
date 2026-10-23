@@ -860,64 +860,6 @@ func (r *ProblemRoutes) AttachAlertTicket(ctx context.Context, tenantID, alertID
 	return nil
 }
 
-// AutoCreateIncidentForAlert creates a minimal incident ticket inside the caller's tx
-// when a firing alert arrives with no open incident.
-func (r *ProblemRoutes) AutoCreateIncidentForAlert(ctx context.Context, tenantID, actorID, title, description, severity string) (string, string, error) {
-	var typeID, prefix string
-	err := r.Q.QueryRow(ctx, `
-		SELECT id::text, prefix FROM ticket_types
-		WHERE tenant_id = $1::uuid AND (name = 'incident' OR is_incident = true)
-		ORDER BY (name = 'incident') DESC, sort
-		LIMIT 1`, tenantID).Scan(&typeID, &prefix)
-	if err != nil {
-		return "", "", err
-	}
-	var seq int64
-	if err := r.Q.QueryRow(ctx, `
-		INSERT INTO ticket_counters (tenant_id, ticket_type_id)
-		VALUES ($1::uuid, $2::uuid)
-		ON CONFLICT (tenant_id, ticket_type_id)
-		DO UPDATE SET last_value = ticket_counters.last_value + 1
-		RETURNING last_value`, tenantID, typeID).Scan(&seq); err != nil {
-		return "", "", err
-	}
-	number := fmt.Sprintf("%s-%d", prefix, seq)
-	prio := severity
-	if prio == "" {
-		prio = "high"
-	}
-	var ticketID string
-	err = r.Q.QueryRow(ctx, `
-		INSERT INTO tickets
-		    (tenant_id, number, ticket_type_id, title, description, status, priority, impact, urgency,
-		     requester_id, opened_by, source, tags, custom_fields)
-		VALUES ($1::uuid, $2, $3::uuid, $4, $5, 'new', $6, $6, $6,
-		        NULLIF($7,'')::uuid, NULLIF($7,'')::uuid, 'api', ARRAY['monitoring','auto-alert'], '{}'::jsonb)
-		RETURNING id::text`,
-		tenantID, number, typeID, title, description, prio, actorID).Scan(&ticketID)
-	return ticketID, number, err
-}
-
-// AutoResolveIncidentFromAlert resolves an open incident ticket when its monitoring alert clears.
-func (r *ProblemRoutes) AutoResolveIncidentFromAlert(ctx context.Context, tenantID, ticketID, fingerprint string) error {
-	tag, err := r.Q.Exec(ctx, `
-		UPDATE tickets
-		SET status = 'resolved',
-		    resolved_at = COALESCE(resolved_at, clock_timestamp()),
-		    version = version + 1,
-		    updated_at = clock_timestamp()
-		WHERE tenant_id = $1::uuid AND id = $2::uuid AND status NOT IN ('resolved', 'closed', 'canceled')`,
-		tenantID, ticketID)
-	if err != nil || tag.RowsAffected() == 0 {
-		return err
-	}
-	_, err = r.Q.Exec(ctx, `
-		INSERT INTO ticket_comments (tenant_id, ticket_id, author_id, author_email, body, visibility, kind)
-		VALUES ($1::uuid, $2::uuid, NULL, 'monitoring@system', $3, 'internal', 'comment')`,
-		tenantID, ticketID, fmt.Sprintf("Monitoring alert `%s` reported recovery; incident auto-resolved.", fingerprint))
-	return err
-}
-
 // ResolveCIRef resolves a CI id, sys_id, or name in the tenant.
 func (r *ProblemRoutes) ResolveCIRef(ctx context.Context, tenantID, ref string) (string, error) {
 	ref = strings.TrimSpace(ref)

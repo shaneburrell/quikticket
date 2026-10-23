@@ -142,6 +142,13 @@ func fullPlans(in CreateInput) CreateInput {
 	return in
 }
 
+// openWindow is a short schedule that contains the current time and stays
+// under the 30-minute standard-model cap used by the pre-approval tests.
+func openWindow() (time.Time, time.Time) {
+	start := time.Now().UTC().Add(-time.Minute)
+	return start, start.Add(20 * time.Minute)
+}
+
 // --- tests ---------------------------------------------------------------------
 
 // The Day-7 acceptance line, part one: a normal change on a critical CI needs
@@ -155,8 +162,12 @@ func TestNormalChangeTwoApprovals(t *testing.T) {
 	e.mustExec(`UPDATE configuration_items SET owner_id = $2 WHERE tenant_id = $1 AND name = $3`,
 		e.tenantID, e.users["admin"], ciName)
 
-	c, err := e.change.Create(ctx, fullPlans(CreateInput{
+	start, end := openWindow()
+	// The agent creates and submits. The admin stays the CI owner, so step 1
+	// still names them and the submitter is not that owner.
+	c, err := e.change.Create(e.as("agent"), fullPlans(CreateInput{
 		ShortDescription: "Big portal release", CI: ciName, Impact: "critical",
+		ScheduledStart: &start, ScheduledEnd: &end,
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -245,8 +256,10 @@ func TestSelfApprovalAutoSkips(t *testing.T) {
 	// low risk → peer review by role agent; the agent user is not the requester,
 	// so make the step's role resolve to the requester only: medium path uses
 	// manager role with manager as the only member — this tenant has exactly one.
+	start, end := openWindow()
 	c, err := e.change.Create(ctx, fullPlans(CreateInput{
 		ShortDescription: "Rotate a TLS cert", Risk: "moderate", Impact: "high",
+		ScheduledStart: &start, ScheduledEnd: &end,
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -316,9 +329,10 @@ func TestStandardModelPreApproval(t *testing.T) {
 		RiskCap: "low", MaxDurMins: 30, ImplPlan: "restart", BackoutPlan: "restart again"}); err != nil {
 		t.Fatal(err)
 	}
+	start, end := openWindow()
 	c, err := e.change.Create(admin, CreateInput{
 		ShortDescription: "Weekly restart", Kind: "standard", Model: "Restart svc",
-		Risk: "low",
+		Risk: "low", ScheduledStart: &start, ScheduledEnd: &end,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -366,8 +380,12 @@ func TestGuards(t *testing.T) {
 	if _, err := e.change.Transition(ctx, c.Number, TransitionInput{To: "implement"}); !errors.Is(err, ErrState) {
 		t.Fatalf("draft→implement: want ErrState, got %v", err)
 	}
-	// approved change with no window can implement, then needs review notes to close
-	c2, err := e.submit(e.as("manager"), fullPlans(CreateInput{ShortDescription: "Quick fix", Risk: "low", Impact: "low"}))
+	// an approved change implements only inside its schedule window
+	start, end := openWindow()
+	c2, err := e.submit(e.as("manager"), fullPlans(CreateInput{
+		ShortDescription: "Quick fix", Risk: "low", Impact: "low",
+		ScheduledStart: &start, ScheduledEnd: &end,
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1103,5 +1121,85 @@ func TestRequesterCannotSelfApprove(t *testing.T) {
 	other := authz.WithGrant(tenant.WithActor(context.Background(), actor), authz.GrantFor(actor, nil))
 	if _, outcome, err := e.change.Decide(other, c.Number, true, "ok"); err != nil || outcome != "approved" {
 		t.Fatalf("peer approve: %v %s", err, outcome)
+	}
+}
+
+func TestChangeGovernance(t *testing.T) {
+	e := newEnv(t)
+	admin := e.as("admin")
+
+	bare, err := e.submit(admin, fullPlans(CreateInput{
+		ShortDescription: "No window", Risk: "low", Impact: "low",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.change.Decide(e.as("agent"), bare.Number, true, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.change.Transition(admin, bare.Number, TransitionInput{To: "implement"}); !errors.Is(err, ErrGuard) {
+		t.Fatalf("implement without a schedule: %v", err)
+	}
+
+	start, end := openWindow()
+	c, err := e.submit(admin, fullPlans(CreateInput{
+		ShortDescription: "Windowed", Risk: "low", Impact: "low",
+		ScheduledStart: &start, ScheduledEnd: &end,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.change.Decide(e.as("agent"), c.Number, true, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().UTC().Add(2 * time.Hour)
+	laterEnd := later.Add(30 * time.Minute)
+	moved, err := e.change.Update(admin, c.Number, UpdateInput{ScheduledStart: &later, ScheduledEnd: &laterEnd})
+	if err != nil {
+		t.Fatalf("reschedule after approval: %v", err)
+	}
+	if moved.State != "schedule" {
+		t.Fatalf("schedule edit must reopen approval, state %s", moved.State)
+	}
+	req, err := e.change.Approvals(admin, c.Number)
+	if err != nil || req.State != "cancelled" {
+		t.Fatalf("approval after schedule edit: %v %+v", err, req)
+	}
+
+	if _, err := e.change.UpsertModel(admin, "short", ModelInput{
+		RiskCap: "low", MaxDurMins: 30, ImplPlan: "go", BackoutPlan: "back",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	longEnd := start.Add(2 * time.Hour)
+	if _, err := e.change.Create(admin, CreateInput{
+		ShortDescription: "Too long", Kind: "standard", Model: "short", Risk: "low",
+		ScheduledStart: &start, ScheduledEnd: &longEnd,
+	}); !errors.Is(err, ErrGuard) {
+		t.Fatalf("duration cap: %v", err)
+	}
+
+	owned, err := e.change.Create(e.as("agent"), CreateInput{ShortDescription: "Mine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var otherID string
+	if err := e.pool.QueryRow(context.Background(), `
+		INSERT INTO users (email, display_name, password_hash) VALUES ($1, 'other agent', 'x')
+		RETURNING id`, "other-"+e.tenantID+"@example.test").Scan(&otherID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = e.pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, otherID) })
+	e.mustExec(`INSERT INTO memberships (tenant_id, user_id, role) VALUES ($1,$2,'agent')`, e.tenantID, otherID)
+	other := tenant.Actor{UserID: otherID, TenantID: e.tenantID, Role: "agent", Email: "o@example.test", Via: "test"}
+	octx := authz.WithGrant(tenant.WithActor(context.Background(), other), authz.GrantFor(other, nil))
+	if _, err := e.change.Update(octx, owned.Number, UpdateInput{Description: sptr("nope")}); !errors.Is(err, authz.ErrDenied{}) {
+		t.Fatalf("stranger update: %v", err)
+	}
+	if err := e.change.Delete(octx, owned.Number); !errors.Is(err, authz.ErrDenied{}) {
+		t.Fatalf("stranger delete: %v", err)
+	}
+	if _, err := e.change.Submit(octx, owned.Number); !errors.Is(err, authz.ErrDenied{}) {
+		t.Fatalf("stranger submit: %v", err)
 	}
 }

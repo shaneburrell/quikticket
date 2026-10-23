@@ -217,8 +217,13 @@ func TestViewsVotesVersions(t *testing.T) {
 	}
 	upd, err := e.kb.UpdateArticle(e.as("agent"), num, ArticleInput{
 		Body: "Updated: also mention recovery codes.", ChangeNote: "recovery codes"})
-	if err != nil || upd.Version != 2 {
-		t.Fatalf("edit bumps version: %v %+v", err, upd)
+	if err != nil || upd.Version != 2 || upd.State != "in_review" {
+		t.Fatalf("published edit returns to review: %v %+v", err, upd)
+	}
+	for _, to := range []string{"approved", "published"} {
+		if _, err := e.kb.Transition(e.as("admin"), num, to); err != nil {
+			t.Fatal(err)
+		}
 	}
 	vers, err := e.kb.Versions(e.as("agent"), num)
 	if err != nil || len(vers) != 2 {

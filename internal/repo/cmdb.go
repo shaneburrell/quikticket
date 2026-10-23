@@ -52,7 +52,7 @@ type CIType struct {
 func (r *CMDBRoutes) ListCITypes(ctx context.Context, tenantID string) ([]CIType, error) {
 	rows, err := r.Q.Query(ctx, `
 		SELECT id, name, class, description, attributes, is_active
-		FROM ci_types WHERE tenant_id = $1 ORDER BY class, lower(name)`, tenantID)
+		FROM ci_types WHERE tenant_id = $1 ORDER BY class, lower(name) LIMIT 200`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -566,7 +566,7 @@ const impactsSQL = `WITH RECURSIVE walk AS (
 	JOIN ci_types t ON t.id = c.ci_type_id
 	LEFT JOIN users u ON u.id = c.owner_id
 	WHERE w.ci_id <> $2::uuid
-	ORDER BY w.depth, lower(c.name)`
+	ORDER BY w.depth, lower(c.name) LIMIT 200`
 
 const depsSQL = `WITH RECURSIVE walk AS (
 		SELECT $2::uuid AS ci_id, NULL::uuid AS parent_id, 0 AS depth, true AS hard, ''::text AS via, ARRAY[$2::uuid] AS path
@@ -584,7 +584,7 @@ const depsSQL = `WITH RECURSIVE walk AS (
 	JOIN ci_types t ON t.id = c.ci_type_id
 	LEFT JOIN users u ON u.id = c.owner_id
 	WHERE w.ci_id <> $2::uuid
-	ORDER BY w.depth, lower(c.name)`
+	ORDER BY w.depth, lower(c.name) LIMIT 200`
 
 // Postgres permits exactly one scan of the recursive table per recursive term,
 // so the two directions are unioned inside a LATERAL, not as sibling arms.
@@ -613,7 +613,7 @@ const bothSQL = `WITH RECURSIVE walk AS (
 	JOIN ci_types t ON t.id = c.ci_type_id
 	LEFT JOIN users u ON u.id = c.owner_id
 	WHERE w.ci_id <> $2::uuid
-	ORDER BY w.depth, lower(c.name)`
+	ORDER BY w.depth, lower(c.name) LIMIT 200`
 
 // ImpactRow scan: walk columns first (depth, parent, hard, via), then CI columns.
 func scanImpactRow(scan func(dest ...any) error) (ImpactRow, error) {
@@ -638,6 +638,7 @@ func (r *CMDBRoutes) CISPathExists(ctx context.Context, tenantID, from, to strin
 			FROM reach p
 			JOIN ci_relationships r ON r.tenant_id = $1 AND r.source_id = p.ci_id
 			WHERE r.relation IN `+hardRelations+` AND NOT r.target_id = ANY(p.path)
+			  AND cardinality(p.path) < 12
 		)
 		SELECT EXISTS(SELECT 1 FROM reach WHERE ci_id = $2::uuid)`,
 		tenantID, to, from).Scan(&found)
@@ -687,9 +688,10 @@ func (r *CMDBRoutes) CreateRelationship(ctx context.Context, tenantID, sourceID,
 	err := r.Q.QueryRow(ctx, `
 		INSERT INTO ci_relationships (tenant_id, source_id, target_id, relation, notes)
 		VALUES ($1, $2::uuid, $3::uuid, $4, $5)
+		ON CONFLICT (source_id, target_id, relation) DO NOTHING
 		RETURNING id`, tenantID, sourceID, targetID, relation, notes).Scan(&id)
-	if db.IsUnique(err) {
-		return "", nil // already related that way: idempotent success
+	if db.IsNotFound(err) {
+		return "", nil // already related that way: idempotent success, and the statement did not abort the transaction
 	}
 	return id, err
 }
@@ -769,7 +771,7 @@ func (r *CMDBRoutes) ListBusinessServices(ctx context.Context, tenantID string) 
 		JOIN configuration_items c ON c.id = b.ci_id
 		LEFT JOIN users u ON u.id = b.owner_id
 		LEFT JOIN sla_policies p ON p.id = b.sla_policy_id
-		WHERE b.tenant_id = $1 ORDER BY lower(b.name)`, tenantID)
+		WHERE b.tenant_id = $1 ORDER BY lower(b.name) LIMIT 200`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -841,7 +843,7 @@ type MaintenanceWindow struct {
 func (r *CMDBRoutes) ListMaintenanceWindows(ctx context.Context, tenantID string) ([]MaintenanceWindow, error) {
 	rows, err := r.Q.Query(ctx, `
 		SELECT id, name, description, kind, start_at, end_at, ci_ids
-		FROM maintenance_windows WHERE tenant_id = $1 ORDER BY start_at`, tenantID)
+		FROM maintenance_windows WHERE tenant_id = $1 ORDER BY start_at LIMIT 200`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -1147,7 +1149,7 @@ func (r *CMDBRoutes) ListAssetCustody(ctx context.Context, tenantID, assetID str
 		LEFT JOIN users u ON u.id = l.user_id
 		LEFT JOIN users au ON au.id = l.actor_id
 		WHERE l.tenant_id = $1::uuid AND l.asset_id = $2::uuid
-		ORDER BY l.created_at DESC, l.id DESC`, tenantID, assetID)
+		ORDER BY l.created_at DESC, l.id DESC LIMIT 200`, tenantID, assetID)
 	if err != nil {
 		return nil, err
 	}
@@ -1181,7 +1183,7 @@ type Contract struct {
 func (r *CMDBRoutes) ListContracts(ctx context.Context, tenantID string) ([]Contract, error) {
 	rows, err := r.Q.Query(ctx, `
 		SELECT id, number, title, vendor, kind, start_date, end_date, value, auto_renew, owner_id, notes
-		FROM contracts WHERE tenant_id = $1 ORDER BY lower(vendor), lower(number)`, tenantID)
+		FROM contracts WHERE tenant_id = $1 ORDER BY lower(vendor), lower(number) LIMIT 200`, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -1243,7 +1245,7 @@ func (r *CMDBRoutes) ListLicenses(ctx context.Context, tenantID string) ([]Licen
 	rows, err := r.Q.Query(ctx, `
 		SELECT id, name, publisher, part_number, kind, seats, used_seats, expiry_date, cost,
 		       COALESCE(contract_id::text, ''), notes
-		FROM licenses WHERE tenant_id = $1 ORDER BY lower(name)`, tenantID)
+		FROM licenses WHERE tenant_id = $1 ORDER BY lower(name) LIMIT 200`, tenantID)
 	if err != nil {
 		return nil, err
 	}

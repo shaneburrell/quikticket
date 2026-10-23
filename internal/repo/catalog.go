@@ -132,7 +132,7 @@ func (r *CatalogRoutes) ListItems(ctx context.Context, tenantID string, activeOn
 	rows, err := r.Q.Query(ctx, `SELECT `+itemCols+`
 		FROM catalog_items i LEFT JOIN catalog_categories c ON c.id = i.category_id
 		WHERE i.tenant_id = $1 AND ($2 OR i.is_active)
-		ORDER BY c.sort_order NULLS LAST, i.name`, tenantID, !activeOnly)
+		ORDER BY c.sort_order NULLS LAST, i.name LIMIT 200`, tenantID, !activeOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -435,7 +435,7 @@ func (r *CatalogRoutes) OrderAudit(ctx context.Context, tenantID, orderID string
 	rows, err := r.Q.Query(ctx, `
 		SELECT a.id::text, a.action, COALESCE(u.display_name, ''), a.detail, a.created_at
 		FROM catalog_audit a LEFT JOIN users u ON u.id = a.actor_id
-		WHERE a.tenant_id = $1 AND a.order_id::text = $2 ORDER BY a.created_at`, tenantID, orderID)
+		WHERE a.tenant_id = $1 AND a.order_id::text = $2 ORDER BY a.created_at LIMIT 200`, tenantID, orderID)
 	if err != nil {
 		return nil, err
 	}
@@ -510,7 +510,7 @@ func defaultJSON(raw json.RawMessage, fallback string) json.RawMessage {
 func (r *CatalogRoutes) ListCategories(ctx context.Context, tenantID string) ([]CatalogCategory, error) {
 	rows, err := r.Q.Query(ctx, `
 		SELECT id::text, name, description, icon, sort_order
-		FROM catalog_categories WHERE tenant_id = $1 ORDER BY sort_order, name`, tenantID)
+		FROM catalog_categories WHERE tenant_id = $1 ORDER BY sort_order, name LIMIT 200`, tenantID)
 	if err != nil {
 		return nil, err
 	}

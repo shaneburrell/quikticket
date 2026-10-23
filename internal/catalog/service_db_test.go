@@ -471,6 +471,29 @@ func TestOrderVisibility(t *testing.T) {
 	}
 }
 
+// Two managers: the one who placed the order cannot approve it. Admins may
+// override (authz.AdminAll), matching change.Decide.
+func TestDecideRejectsSelfApproval(t *testing.T) {
+	e := newEnv(t)
+	e.seedLaptop(t)
+	other := e.asNew("manager", "other-manager")
+	form, _ := json.Marshal(map[string]any{"model": "ThinkPad T14", "reason": "I am a manager"})
+	o, err := e.catalog.Order(e.as("manager"), OrderInput{
+		Reason: "self", Items: []OrderLine{{Item: "New Laptop", FormData: form}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.State != "pending_approval" {
+		t.Fatalf("order with a second manager must wait: %+v", o)
+	}
+	if _, _, err := e.catalog.Decide(e.as("manager"), o.Number, true, "mine"); !errors.Is(err, repo.ErrNotCandidate) {
+		t.Fatalf("self-approve: %v, want ErrNotCandidate", err)
+	}
+	if _, _, err := e.catalog.Decide(other, o.Number, true, "ok"); err != nil {
+		t.Fatalf("other manager approve: %v", err)
+	}
+}
+
 // a manager ordering a manager-approved item skips the self-approval — but
 // still keeps the paperwork.
 func TestSoleManagerAutoSkips(t *testing.T) {

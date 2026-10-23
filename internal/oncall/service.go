@@ -18,6 +18,7 @@ import (
 
 	"github.com/shaneburrell/quikticket/internal/audit"
 	"github.com/shaneburrell/quikticket/internal/authz"
+	"github.com/shaneburrell/quikticket/internal/clock"
 	"github.com/shaneburrell/quikticket/internal/config"
 	"github.com/shaneburrell/quikticket/internal/db"
 	"github.com/shaneburrell/quikticket/internal/repo"
@@ -40,12 +41,12 @@ type Service struct {
 	logger  *slog.Logger
 	groups  *routing.Service
 	auditor *audit.Service
-	clk     func() time.Time
+	clk     clock.Clock
 }
 
 // New wires the service.
 func New(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger, groups *routing.Service) *Service {
-	return &Service{cfg: cfg, pool: pool, logger: logger, groups: groups, clk: time.Now}
+	return &Service{cfg: cfg, pool: pool, logger: logger, groups: groups, clk: clock.Real{}}
 }
 
 // groupID resolves a group reference (id or name) to its id.
@@ -61,7 +62,26 @@ func (s *Service) groupID(ctx context.Context, ref string) (string, error) {
 func (s *Service) WithAudit(a *audit.Service) *Service { s.auditor = a; return s }
 
 // WithClock swaps the clock (tests).
-func (s *Service) WithClock(f func() time.Time) *Service { s.clk = f; return s }
+func (s *Service) WithClock(c clock.Clock) *Service { s.clk = c; return s }
+
+func (s *Service) now() time.Time {
+	if s.clk == nil {
+		return clock.Real{}.Now()
+	}
+	return s.clk.Now()
+}
+
+func (s *Service) location(ctx context.Context, tenantID string) *time.Location {
+	tz, err := s.repo(ctx).TenantTimezone(ctx, tenantID)
+	if err != nil || strings.TrimSpace(tz) == "" {
+		return time.UTC
+	}
+	loc, err := time.LoadLocation(strings.TrimSpace(tz))
+	if err != nil {
+		return time.UTC
+	}
+	return loc
+}
 
 func (s *Service) repo(ctx context.Context) *repo.OncallRoutes {
 	return repo.NewOncall(db.QuerierFrom(ctx, s.pool))
@@ -99,7 +119,7 @@ func (s *Service) Now(ctx context.Context) ([]repo.OncallNow, error) {
 	if err != nil {
 		return nil, err
 	}
-	now := s.clk().UTC()
+	now := s.now()
 	out := make([]repo.OncallNow, 0, len(groups))
 	for _, g := range groups {
 		if !g.IsActive {
@@ -147,10 +167,10 @@ func (s *Service) List(ctx context.Context, groupRef string, from, to time.Time)
 		}
 	}
 	if to.IsZero() {
-		to = s.clk().UTC().Add(14 * 24 * time.Hour)
+		to = s.now().Add(14 * 24 * time.Hour)
 	}
 	if from.IsZero() {
-		from = s.clk().UTC().Add(-24 * time.Hour)
+		from = s.now().Add(-24 * time.Hour)
 	}
 	if !to.After(from) {
 		return nil, fmt.Errorf("oncall: window must move forward: %w", ErrInvalid)
@@ -209,15 +229,17 @@ func (s *Service) Create(ctx context.Context, in ShiftInput) (repo.OncallShift, 
 	if end.Sub(start) > 30*24*time.Hour {
 		return repo.OncallShift{}, fmt.Errorf("oncall: a shift may not exceed 30 days: %w", ErrInvalid)
 	}
-	shift, err := r.InsertOncall(ctx, a.TenantID, groupID, userID, start, end, kind, strings.TrimSpace(in.Note), a.UserID)
-	if err != nil {
-		return repo.OncallShift{}, err
-	}
-	if err := s.auditLog(ctx, "oncall.shift.create", shift.ID,
-		fmt.Sprintf("%s on call for %s", shift.UserName, groupID), map[string]any{"kind": kind}); err != nil {
-		s.logger.Warn("oncall: audit create failed", "err", err)
-	}
-	return shift, nil
+	var shift repo.OncallShift
+	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		var e error
+		shift, e = repo.NewOncall(q).InsertOncall(ctx, a.TenantID, groupID, userID, start, end, kind, strings.TrimSpace(in.Note), a.UserID)
+		if e != nil {
+			return e
+		}
+		return s.auditLog(ctx, "oncall.shift.create", shift.ID,
+			fmt.Sprintf("%s on call for %s", shift.UserName, groupID), map[string]any{"kind": kind})
+	})
+	return shift, err
 }
 
 // Delete removes a shift.
@@ -229,16 +251,16 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	if err := authz.Require(ctx, authz.RoutingManage); err != nil {
 		return err
 	}
-	if err := s.repo(ctx).DeleteOncall(ctx, a.TenantID, id); err != nil {
-		if errors.Is(err, repo.ErrOncallNotFound) {
-			return ErrNotFound
+	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		if err := repo.NewOncall(q).DeleteOncall(ctx, a.TenantID, id); err != nil {
+			if errors.Is(err, repo.ErrOncallNotFound) {
+				return ErrNotFound
+			}
+			return err
 		}
-		return err
-	}
-	if err := s.auditLog(ctx, "oncall.shift.delete", id, "shift removed", nil); err != nil {
-		s.logger.Warn("oncall: audit delete failed", "err", err)
-	}
-	return nil
+		return s.auditLog(ctx, "oncall.shift.delete", id, "shift removed", nil)
+	})
+	return err
 }
 
 // ExpandInput fans one weekly template out into concrete shifts. Users
@@ -298,29 +320,32 @@ func (s *Service) Expand(ctx context.Context, in ExpandInput) ([]repo.OncallShif
 		ids = append(ids, uid)
 	}
 
-	now := s.clk().UTC()
-	// Next occurrence of the weekday at or after today.
+	loc := s.location(ctx, a.TenantID)
+	now := s.now().In(loc)
+	// Next occurrence of the weekday at or after today, in the tenant zone.
+	// An empty or unparseable tenants.timezone stays UTC.
 	delta := (int(wd) - int(now.Weekday()) + 7) % 7
-	first := time.Date(now.Year(), now.Month(), now.Day(), hh, mm, 0, 0, time.UTC).AddDate(0, 0, delta)
+	first := time.Date(now.Year(), now.Month(), now.Day(), hh, mm, 0, 0, loc).AddDate(0, 0, delta)
 	if first.Before(now) {
 		first = first.AddDate(0, 0, 7)
 	}
 	var out []repo.OncallShift
-	for w := 0; w < in.Weeks; w++ {
-		start := first.AddDate(0, 0, 7*w)
-		end := start.Add(time.Duration(in.Hours) * time.Hour)
-		uid := ids[w%len(ids)]
-		shift, err := r.InsertOncall(ctx, a.TenantID, groupID, uid, start, end, "schedule",
-			fmt.Sprintf("weekly rota %s %s", in.Weekday, in.Start), a.UserID)
-		if err != nil {
-			return nil, err
+	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, q db.Querier) error {
+		r := repo.NewOncall(q)
+		for w := 0; w < in.Weeks; w++ {
+			start := first.AddDate(0, 0, 7*w)
+			end := start.Add(time.Duration(in.Hours) * time.Hour)
+			uid := ids[w%len(ids)]
+			shift, err := r.InsertOncall(ctx, a.TenantID, groupID, uid, start, end, "schedule",
+				fmt.Sprintf("weekly rota %s %s", in.Weekday, in.Start), a.UserID)
+			if err != nil {
+				return err
+			}
+			out = append(out, shift)
 		}
-		out = append(out, shift)
-	}
-	if err := s.auditLog(ctx, "oncall.rota.expand", groupID,
-		fmt.Sprintf("%d weeks of on-call for %s", in.Weeks, groupID),
-		map[string]any{"weekday": in.Weekday, "start": in.Start, "hours": in.Hours, "users": len(ids)}); err != nil {
-		s.logger.Warn("oncall: audit expand failed", "err", err)
-	}
-	return out, nil
+		return s.auditLog(ctx, "oncall.rota.expand", groupID,
+			fmt.Sprintf("%d weeks of on-call for %s", in.Weeks, groupID),
+			map[string]any{"weekday": in.Weekday, "start": in.Start, "hours": in.Hours, "users": len(ids)})
+	})
+	return out, err
 }

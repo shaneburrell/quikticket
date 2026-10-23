@@ -12,7 +12,10 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"errors"
+
 	"github.com/shaneburrell/quikticket/internal/authz"
+	"github.com/shaneburrell/quikticket/internal/clock"
 	"github.com/shaneburrell/quikticket/internal/config"
 	"github.com/shaneburrell/quikticket/internal/db"
 	"github.com/shaneburrell/quikticket/internal/repo"
@@ -24,16 +27,29 @@ type Service struct {
 	cfg    *config.Config
 	pool   *pgxpool.Pool
 	logger *slog.Logger
-	clock  func() time.Time
+	clock  clock.Clock
 }
 
 // New wires the service the same way every domain service is wired.
 func New(cfg *config.Config, pool *pgxpool.Pool, logger *slog.Logger) *Service {
-	return &Service{cfg: cfg, pool: pool, logger: logger, clock: time.Now}
+	return &Service{cfg: cfg, pool: pool, logger: logger, clock: clock.Real{}}
 }
 
 // WithClock swaps the clock (tests).
-func (s *Service) WithClock(f func() time.Time) *Service { s.clock = f; return s }
+func (s *Service) WithClock(c clock.Clock) *Service {
+	if c == nil {
+		c = clock.Real{}
+	}
+	s.clock = c
+	return s
+}
+
+func (s *Service) now() time.Time {
+	if s.clock == nil {
+		return clock.Real{}.Now()
+	}
+	return s.clock.Now()
+}
 
 func actorFrom(ctx context.Context) (tenant.Actor, error) {
 	a, ok := tenant.FromContext(ctx)
@@ -93,7 +109,7 @@ func (s *Service) Summary(ctx context.Context, days int) (Summary, error) {
 	if days > 365 {
 		days = 365
 	}
-	to := s.clock().UTC()
+	to := s.now().UTC()
 	from := to.Add(-time.Duration(days) * 24 * time.Hour)
 	r := repo.NewRatings(db.QuerierFrom(ctx, s.pool))
 
@@ -134,7 +150,7 @@ func (s *Service) Summary(ctx context.Context, days int) (Summary, error) {
 		out.Backlog = map[string]int{}
 	}
 	if len(errs) > 0 {
-		s.logger.Error("reports: partial summary", "tenant", a.TenantID, "errors", fmt.Sprint(errs))
+		return out, fmt.Errorf("reports: summary: %w", errors.Join(errs...))
 	}
 	return out, nil
 }
