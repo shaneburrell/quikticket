@@ -269,6 +269,9 @@ func completeDeps(deps Deps) Deps {
 	if aiSvc != nil && ticketSvc != nil {
 		aiSvc.SetTickets(ticketSvc)
 	}
+	if p, ok := deps.Problem.(*problem.Service); ok && p != nil && ticketSvc != nil {
+		p.SetTickets(ticketSvc)
+	}
 	if deps.Catalog == nil && ticketSvc != nil && changeSvc != nil {
 		deps.Catalog = catalog.New(deps.Cfg, deps.Pool, deps.Logger, ticketSvc, changeSvc)
 	}

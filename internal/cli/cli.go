@@ -150,6 +150,7 @@ func serve(ctx context.Context, args []string) error {
 	cmdbSvc := cmdb.New(cfg, pool, logger)
 	changeSvc := change.New(cfg, pool, logger)
 	problemSvc := problem.New(cfg, pool, logger)
+	problemSvc.SetTickets(ticketSvc)
 	oncallSvc := oncall.New(cfg, pool, logger, routingSvc)
 	aiSvc := ai.New(cfg, pool, logger)
 	featuresSvc := features.New(pool)
