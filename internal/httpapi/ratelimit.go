@@ -30,20 +30,39 @@ type bucket struct {
 	last   time.Time
 }
 
+// The limiter is consulted before authentication and is keyed by a raw bearer
+// hash, so an attacker can mint a new bucket per request. Cap the map and
+// drop idle buckets on a short interval instead of retaining them for an hour.
+const (
+	maxRateBuckets = 8192
+	rateGCInterval = 30 * time.Second
+	rateBucketIdle = 2 * time.Minute
+)
+
 func newLimiter() *limiter {
 	return &limiter{buckets: map[string]*bucket{}}
 }
 
 // allow consumes one token for key if the bucket has one. rps <= 0 disables
-// limiting entirely (always allow, no state kept).
+// limiting entirely (always allow, no state kept). A new key is refused when
+// the bucket map is already at maxRateBuckets so the map cannot grow without bound.
 func (l *limiter) allow(key string, rps float64, burst int, now time.Time) bool {
 	if rps <= 0 {
 		return true
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.lastGC.IsZero() || now.Sub(l.lastGC) > rateGCInterval {
+		l.gcLocked(now)
+	}
 	b := l.buckets[key]
 	if b == nil {
+		if len(l.buckets) >= maxRateBuckets {
+			l.gcLocked(now)
+		}
+		if len(l.buckets) >= maxRateBuckets {
+			return false
+		}
 		b = &bucket{tokens: float64(burst), last: now}
 		l.buckets[key] = b
 	}
@@ -60,16 +79,16 @@ func (l *limiter) allow(key string, rps float64, burst int, now time.Time) bool 
 		return false
 	}
 	b.tokens--
-	// occasional garbage collection of dead buckets (hourly at worst)
-	if now.Sub(l.lastGC) > time.Hour {
-		for k, v := range l.buckets {
-			if now.Sub(v.last) > 2*time.Hour {
-				delete(l.buckets, k)
-			}
-		}
-		l.lastGC = now
-	}
 	return true
+}
+
+func (l *limiter) gcLocked(now time.Time) {
+	for k, v := range l.buckets {
+		if now.Sub(v.last) > rateBucketIdle {
+			delete(l.buckets, k)
+		}
+	}
+	l.lastGC = now
 }
 
 // RateKeyPrincipal meters authenticated callers: one bucket per API token (a

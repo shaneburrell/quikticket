@@ -33,6 +33,9 @@ func (s *Server) handleImportTickets(w http.ResponseWriter, r *http.Request) {
 func csvBody(w http.ResponseWriter, r *http.Request) (string, bool) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
+		if writeTooLarge(w, r, err) {
+			return "", false
+		}
 		writeProblem(w, r, http.StatusBadRequest, "bad_body", "could not read CSV body (1 MiB max)")
 		return "", false
 	}

@@ -94,9 +94,10 @@ func TestToolsListMirrorsGrants(t *testing.T) {
 		"incident_declare", "incident_list")
 
 	// scoped agent token (tickets:read only): read path yes, everything else no.
-	mustHave(scoped, "tickets_search", "ticket_get", "tickets_my_queue", "ai_triage", "ticket_rate")
+	mustHave(scoped, "tickets_search", "ticket_get", "tickets_my_queue", "ai_triage", "ticket_rate",
+		"queue_my_inbox", "ticket_comment_add", "ticket_bulk_update")
 	mustNot(scoped, "ticket_create", "ticket_transition", "change_get", "kb_search",
-		"catalog_list", "cmdb_search", "sla_status", "routing_rules_list", "queue_my_inbox",
+		"catalog_list", "cmdb_search", "sla_status", "routing_rules_list", "ticket_merge",
 		"reports_summary", "reports_scorecards", "problem_search", "incident_get", "oncall_now")
 }
 

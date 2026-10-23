@@ -122,6 +122,8 @@ func TestRequestIDAndSecurityHeaders(t *testing.T) {
 }
 
 func TestTrustedRequestIDEchoedBack(t *testing.T) {
+	// httptest's default peer is 192.0.2.1. Only that proxy may supply the id.
+	t.Setenv("QUIK_TRUSTED_PROXIES", "192.0.2.1")
 	h := newTestServer(t)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
@@ -129,7 +131,16 @@ func TestTrustedRequestIDEchoedBack(t *testing.T) {
 	h.ServeHTTP(rec, req)
 
 	if got := rec.Result().Header.Get("X-Request-Id"); got != "abc123456789" {
-		t.Errorf("request id = %q, want the caller's value back", got)
+		t.Errorf("request id = %q, want the trusted proxy's value back", got)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.RemoteAddr = "198.51.100.8:9"
+	req.Header.Set("X-Request-Id", "spoofed-request-id")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if got := rec.Result().Header.Get("X-Request-Id"); got == "spoofed-request-id" {
+		t.Fatal("an untrusted peer must not supply the request id")
 	}
 }
 

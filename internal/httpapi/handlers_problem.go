@@ -3,7 +3,6 @@ package httpapi
 import (
 	"errors"
 	"net/http"
-	"strconv"
 
 	"github.com/go-chi/chi/v5"
 
@@ -57,7 +56,10 @@ func (s *Server) handleProblemCreate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProblemSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
+	limit, ok := queryInt(w, r, "limit")
+	if !ok {
+		return
+	}
 	ps, total, err := s.Problem.Search(r.Context(), q.Get("status"), q.Get("severity"), q.Get("q"), limit)
 	if err != nil {
 		failProb(w, r, s, err)

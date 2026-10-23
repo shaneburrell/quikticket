@@ -3,6 +3,7 @@ package mcpsrv
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -43,45 +44,53 @@ var toolPermissions = map[string]string{
 	"tickets_my_queue":           authz.TicketsRead,
 	"ticket_create":              authz.TicketsCreate,
 	"ticket_update":              authz.TicketsUpdate,
-	"ticket_comment_add":         authz.TicketsUpdate,
-	"ticket_bulk_update":         authz.TicketsUpdate,
-	"ticket_merge":               authz.TicketsTransition,
-	"macros_list":                authz.TicketsAssign,
-	"macro_upsert":               authz.TicketsAssign,
-	"macro_delete":               authz.TicketsAssign,
-	"ticket_apply_macro":         authz.TicketsAssign,
-	"ticket_checklist_list":      authz.TicketsRead,
-	"ticket_checklist_upsert":    authz.TicketsUpdate,
-	"ticket_checklist_toggle":    authz.TicketsUpdate,
-	"ticket_time_log":            authz.TicketsAssign,
-	"ticket_time_list":           authz.TicketsAssign,
-	"presence_heartbeat":         authz.TicketsRead,
-	"ticket_transition":          authz.TicketsTransition,
-	"tickets_import":             authz.TicketsCreate,
-	"users_import":               authz.UserInvite,
-	"tenant_export":              authz.TenantExport,
-	"onboarding_status":          authz.UserInvite,
-	"features_set":               authz.FeatureManage,
-	"ticket_rate":                authz.TicketsRead,
-	"reports_summary":            authz.TicketsReadAll,
-	"oncall_now":                 authz.RoutingRead,
-	"oncall_shift_create":        authz.RoutingManage,
-	"oncall_shift_delete":        authz.RoutingManage,
-	"oncall_rota_expand":         authz.RoutingManage,
-	"reports_scorecards":         authz.TicketsReadAll,
-	"email_ingestions":           authz.TicketsReadAll,
-	"audit_search":               authz.AuditRead,
-	"audit_verify":               authz.AuditRead,
+	// Requesters comment (tickets:read). The service still refuses internal notes
+	// without tickets:assign.
+	"ticket_comment_add": authz.TicketsRead,
+	// Bulk has no single gate: status rows need the transition permission and
+	// field rows need tickets:update. tickets:read is the lower bound every
+	// caller who can see a ticket already has; per-row checks stay in the service.
+	"ticket_bulk_update": authz.TicketsRead,
+	// Merge's route gate is tickets:update. The service also requires
+	// tickets:transition; that second check is not weakened here.
+	"ticket_merge":            authz.TicketsUpdate,
+	"macros_list":             authz.TicketsAssign,
+	"macro_upsert":            authz.TicketsAssign,
+	"macro_delete":            authz.TicketsAssign,
+	"ticket_apply_macro":      authz.TicketsAssign,
+	"ticket_checklist_list":   authz.TicketsRead,
+	"ticket_checklist_upsert": authz.TicketsUpdate,
+	"ticket_checklist_toggle": authz.TicketsUpdate,
+	"ticket_time_log":         authz.TicketsAssign,
+	"ticket_time_list":        authz.TicketsAssign,
+	"presence_heartbeat":      authz.TicketsRead,
+	"ticket_transition":       authz.TicketsTransition,
+	"tickets_import":          authz.TicketsCreate,
+	"users_import":            authz.UserInvite,
+	"tenant_export":           authz.TenantExport,
+	"onboarding_status":       authz.UserInvite,
+	"features_set":            authz.FeatureManage,
+	"ticket_rate":             authz.TicketsRead,
+	"reports_summary":         authz.TicketsReadAll,
+	"oncall_now":              authz.RoutingRead,
+	"oncall_shift_create":     authz.RoutingManage,
+	"oncall_shift_delete":     authz.RoutingManage,
+	"oncall_rota_expand":      authz.RoutingManage,
+	"reports_scorecards":      authz.TicketsReadAll,
+	"email_ingestions":        authz.TicketsReadAll,
+	"audit_search":            authz.AuditRead,
+	"audit_verify":            authz.AuditRead,
 	// routing & queues
-	"groups_list":          authz.RoutingRead,
-	"queues_list":          authz.RoutingRead,
-	"routing_rules_list":   authz.RoutingRead,
-	"routing_simulate":     authz.RoutingRead,
-	"ticket_explain":       authz.TicketsRead,
-	"automations_list":     authz.RoutingRead,
-	"automation_upsert":    authz.RoutingManage,
-	"automation_delete":    authz.RoutingManage,
-	"queue_my_inbox":       authz.RoutingRead,
+	"groups_list":        authz.RoutingRead,
+	"queues_list":        authz.RoutingRead,
+	"routing_rules_list": authz.RoutingRead,
+	"routing_simulate":   authz.RoutingRead,
+	"ticket_explain":     authz.TicketsRead,
+	"automations_list":   authz.RoutingRead,
+	"automation_upsert":  authz.RoutingManage,
+	"automation_delete":  authz.RoutingManage,
+	// Inbox search is Tickets.Search (tickets:read), not the routing catalogue.
+	"queue_my_inbox":       authz.TicketsRead,
 	"routing_rules_upsert": authz.RoutingManage,
 	"routing_rules_delete": authz.RoutingManage,
 	// SLA
@@ -240,15 +249,24 @@ var (
 	errNoResolver = errors.New("identity resolution is not configured")
 )
 
-// installGuards wires the two Day-9 receiving middlewares onto a built server:
-// scope-mirrored tools/list and a per-call audit of tools/call into
-// mcp_tool_calls. Both are best-effort observers — neither may change whether
-// a call itself succeeds, and neither replaces the per-tool authz checks.
+// installGuards wires tools/list filtering, tools/call permission enforcement,
+// and a per-call audit of tools/call into mcp_tool_calls. The list filter is
+// not the authorization boundary: tools/call denies a token that lacks the
+// mapped permission even when the caller already knows the tool name. Service
+// checks still run after the guard and are not weakened by it.
 func installGuards(d Deps, s *mcp.Server) {
 	s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			switch method {
 			case "tools/list":
+				bearer := bearerFromRequest(req)
+				if bearer != "" {
+					if _, err := d.identityBearer(ctx, bearer); err != nil {
+						// A presented token that is invalid or revoked must not
+						// receive the admin catalogue.
+						return nil, fmt.Errorf("unauthorized")
+					}
+				}
 				res, err := next(ctx, method, req)
 				if err != nil {
 					return res, err
@@ -257,11 +275,13 @@ func installGuards(d Deps, s *mcp.Server) {
 				if !ok || len(ltr.Tools) == 0 {
 					return res, nil
 				}
-				id, err := d.identityBearer(ctx, bearerFromRequest(req))
-				if err != nil {
-					// anonymous (dev mode) or unresolvable: show everything,
-					// the calls themselves still refuse
+				// No bearer: dev mode shows the full surface; calls still refuse.
+				if bearer == "" && d.StaticIdentity == nil {
 					return res, nil
+				}
+				id, err := d.identityBearer(ctx, bearer)
+				if err != nil {
+					return nil, fmt.Errorf("unauthorized")
 				}
 				kept := ltr.Tools[:0]
 				for _, tool := range ltr.Tools {
@@ -280,29 +300,61 @@ func installGuards(d Deps, s *mcp.Server) {
 					tool = ctr.Params.Name
 				}
 				start := time.Now()
-				res, callErr := next(ctx, method, req)
-				if d.Pool != nil {
-					id, _ := d.identityBearer(ctx, bearerFromRequest(req))
-					ok := callErr == nil
-					detail := ""
-					if callErr != nil {
-						detail = callErr.Error()
-					} else if ctr, isRes := res.(*mcp.CallToolResult); isRes && ctr != nil && ctr.IsError {
-						ok = false
-						detail = "tool error"
-					}
-					// the audit row must never fail the call it audits
-					if err := repo.NewHardening(d.Pool).MCPAuditInsert(
-						context.WithoutCancel(ctx),
-						id.Actor.TenantID, id.Actor.UserID, id.Actor.Name,
-						tool, ok, time.Since(start).Milliseconds(), detail,
-					); err != nil && d.Logger != nil {
-						d.Logger.Warn("mcp audit insert failed", "tool", tool, "err", err)
-					}
+				if denied := d.denyToolCall(ctx, req, tool); denied != nil {
+					d.auditToolCall(ctx, req, tool, start, denied, nil)
+					return denied, nil
 				}
+				res, callErr := next(ctx, method, req)
+				d.auditToolCall(ctx, req, tool, start, res, callErr)
 				return res, callErr
 			}
 			return next(ctx, method, req)
 		}
 	})
+}
+
+// denyToolCall enforces toolPermissions on tools/call. Personal tools and
+// anonymous dev sessions fall through to the handler. A resolved identity that
+// lacks the mapped permission (or calls an unclassified tool) is denied here,
+// before the handler runs.
+func (d Deps) denyToolCall(ctx context.Context, req mcp.Request, tool string) *mcp.CallToolResult {
+	if _, personal := personalTools[tool]; personal {
+		return nil
+	}
+	id, err := d.identityBearer(ctx, bearerFromRequest(req))
+	if err != nil {
+		// No resolvable identity: the handler reports "no token" / anonymous.
+		return nil
+	}
+	perm, ok := toolPermissions[tool]
+	if !ok {
+		return toolErrorOut("permission denied: tool is not available to this token")
+	}
+	if !id.Grant.Allows(perm) {
+		return toolErrorOut("permission denied: requires " + perm)
+	}
+	return nil
+}
+
+func (d Deps) auditToolCall(ctx context.Context, req mcp.Request, tool string, start time.Time, res mcp.Result, callErr error) {
+	if d.Pool == nil {
+		return
+	}
+	id, _ := d.identityBearer(ctx, bearerFromRequest(req))
+	ok := callErr == nil
+	detail := ""
+	if callErr != nil {
+		detail = callErr.Error()
+	} else if ctr, isRes := res.(*mcp.CallToolResult); isRes && ctr != nil && ctr.IsError {
+		ok = false
+		detail = "tool error"
+	}
+	// the audit row must never fail the call it audits
+	if err := repo.NewHardening(d.Pool).MCPAuditInsert(
+		context.WithoutCancel(ctx),
+		id.Actor.TenantID, id.Actor.UserID, id.Actor.Name,
+		tool, ok, time.Since(start).Milliseconds(), detail,
+	); err != nil && d.Logger != nil {
+		d.Logger.Warn("mcp audit insert failed", "tool", tool, "err", err)
+	}
 }

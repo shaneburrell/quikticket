@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -249,5 +251,244 @@ func TestTicketETagAndIfMatch(t *testing.T) {
 	}
 	if rec := patch(`W/"junk"`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("unparseable If-Match must be 400, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestDecodeJSONBodyTooLarge(t *testing.T) {
+	body := bytes.Repeat([]byte("a"), (2<<20)+8)
+	r := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	var out map[string]any
+	if decodeJSON(w, r, &out) {
+		t.Fatal("oversized JSON must be rejected")
+	}
+	assertBodyTooLarge(t, w)
+}
+
+func TestCSVBodyTooLarge(t *testing.T) {
+	body := bytes.Repeat([]byte("a"), (1<<20)+8)
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/imports/users", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	if _, ok := csvBody(w, r); ok {
+		t.Fatal("oversized CSV must be rejected")
+	}
+	assertBodyTooLarge(t, w)
+}
+
+func TestRawUploadBodyTooLarge(t *testing.T) {
+	// Raw attachment uploads pass r.Body (a MaxBytesReader from MaxBody) into
+	// the service, which returns the reader error. The handler maps it with
+	// writeTooLarge — exercise that path without a stored ticket.
+	payload := bytes.Repeat([]byte("x"), 64)
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/tickets/1/attachments?filename=a.bin", bytes.NewReader(payload))
+	w := httptest.NewRecorder()
+	limited := http.MaxBytesReader(w, r.Body, 16)
+	_, err := io.ReadAll(limited)
+	if !writeTooLarge(w, r, err) {
+		t.Fatal("raw upload must map MaxBytesError to 413")
+	}
+	assertBodyTooLarge(t, w)
+}
+
+func assertBodyTooLarge(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status %d body %s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.Contains(ct, "problem+json") {
+		t.Fatalf("content-type %q", ct)
+	}
+	var problem map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil {
+		t.Fatal(err)
+	}
+	if problem["code"] != "body_too_large" || problem["status"] != float64(http.StatusRequestEntityTooLarge) {
+		t.Fatalf("problem = %v", problem)
+	}
+}
+
+func TestQueryIntRejectsNonInteger(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/cis?limit=lots&offset=1", nil)
+	w := httptest.NewRecorder()
+	if _, ok := queryInt(w, r, "limit"); ok {
+		t.Fatal("non-integer limit must fail")
+	}
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status %d", w.Code)
+	}
+	var problem map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil {
+		t.Fatal(err)
+	}
+	if problem["code"] != "invalid_filter" {
+		t.Fatalf("code = %v", problem["code"])
+	}
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest(http.MethodGet, "/api/v1/cis?offset=nope", nil)
+	if _, ok := queryInt(w, r, "offset"); ok || w.Code != http.StatusBadRequest {
+		t.Fatalf("offset status %d ok path", w.Code)
+	}
+}
+
+func TestRealIPRightmostUntrustedHop(t *testing.T) {
+	var got string
+	h := RealIP([]string{"10.0.0.0/8"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.RemoteAddr
+	}))
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "10.1.2.3:443"
+	// Leftmost is spoofed. The rightmost trusted hop is the proxy; the client is 203.0.113.9.
+	r.Header.Set("X-Forwarded-For", "1.1.1.1, 203.0.113.9, 10.9.9.9")
+	h.ServeHTTP(httptest.NewRecorder(), r)
+	if got != "203.0.113.9:0" {
+		t.Fatalf("client = %s, want 203.0.113.9:0", got)
+	}
+
+	r = httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "198.51.100.4:1234"
+	r.Header.Set("X-Forwarded-For", "1.1.1.1")
+	h.ServeHTTP(httptest.NewRecorder(), r)
+	if got != "198.51.100.4:1234" {
+		t.Fatalf("untrusted peer must keep its address, got %s", got)
+	}
+}
+
+func TestRequestIDOnlyFromTrustedProxy(t *testing.T) {
+	var id string
+	h := RequestID([]string{"10.0.0.0/8"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id = RequestIDFrom(r.Context())
+	}))
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "198.51.100.4:1"
+	r.Header.Set("X-Request-Id", "client-supplied-id")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	if id == "client-supplied-id" || rec.Header().Get("X-Request-Id") == "client-supplied-id" {
+		t.Fatal("untrusted peer must not set the request id")
+	}
+
+	r = httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "10.0.0.5:1"
+	r.Header.Set("X-Request-Id", "proxy-supplied-id")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	if id != "proxy-supplied-id" || rec.Header().Get("X-Request-Id") != "proxy-supplied-id" {
+		t.Fatalf("trusted proxy id = %q header %q", id, rec.Header().Get("X-Request-Id"))
+	}
+}
+
+func TestPanicLogIncludesRequestID(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	h := RequestID(nil)(Recoverer(logger)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	})))
+	r := httptest.NewRequest(http.MethodGet, "/x", nil)
+	r.RemoteAddr = "127.0.0.1:1"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status %d", rec.Code)
+	}
+	id := rec.Header().Get("X-Request-Id")
+	if id == "" || !strings.Contains(buf.String(), id) {
+		t.Fatalf("panic log %s missing request id %q", buf.String(), id)
+	}
+}
+
+func TestAccessLogRedactsOIDCQuery(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	h := AccessLog(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=secret-code&state=secret-state&token=secret-token&access_token=secret-access&ok=1", nil)
+	h.ServeHTTP(httptest.NewRecorder(), r)
+	line := buf.String()
+	for _, leak := range []string{"secret-code", "secret-state", "secret-token", "secret-access"} {
+		if strings.Contains(line, leak) {
+			t.Fatalf("query leaked %s: %s", leak, line)
+		}
+	}
+	if !strings.Contains(line, "REDACTED") || !strings.Contains(line, "ok=1") {
+		t.Fatalf("redacted query missing: %s", line)
+	}
+}
+
+func TestStreamPathPrefix(t *testing.T) {
+	if !streamPath("/api/v1/events/stream") || !streamPath("/api/v1/events/stream/extra") {
+		t.Fatal("SSE paths must be prefix-matched")
+	}
+	if !streamPath("/mcp") || !streamPath("/mcp/message") {
+		t.Fatal("/mcp streams must be exempt from gzip buffering")
+	}
+	if streamPath("/api/v1/events") || streamPath("/api/v1/tickets") {
+		t.Fatal("non-stream paths must stay compressible")
+	}
+}
+
+func TestRateBucketCap(t *testing.T) {
+	l := newLimiter()
+	t0 := time.Now()
+	for i := 0; i < maxRateBuckets; i++ {
+		if !l.allow(fmt.Sprintf("k%d", i), 1, 1, t0) {
+			t.Fatalf("bucket %d should be admitted", i)
+		}
+	}
+	if l.allow("overflow", 1, 1, t0) {
+		t.Fatal("bucket map must not grow past the cap")
+	}
+	if len(l.buckets) > maxRateBuckets {
+		t.Fatalf("len %d", len(l.buckets))
+	}
+}
+
+func TestIdempotencyDoesNotTruncateClient(t *testing.T) {
+	th := newTicketHarness(t)
+	ctx := context.Background()
+	var tenantID string
+	if err := th.h.pool.QueryRow(ctx, `SELECT id FROM tenants WHERE slug = $1`, th.tenant).Scan(&tenantID); err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{
+		Cfg: th.h.cfg, Pool: th.h.pool,
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		limiter: newLimiter(),
+	}
+	payload := strings.Repeat("x", maxIdempotentBody+4096)
+	calls := 0
+	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			a := tenant.Actor{UserID: th.agentID, TenantID: tenantID, Role: "agent", Via: "test"}
+			next.ServeHTTP(w, req.WithContext(tenant.WithActor(req.Context(), a)))
+		})
+	})
+	r.Use(srv.idempotency)
+	r.Post("/big", func(w http.ResponseWriter, req *http.Request) {
+		calls++
+		writeJSON(w, http.StatusOK, map[string]any{"blob": payload})
+	})
+
+	do := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/big", nil)
+		req.Header.Set("Idempotency-Key", "big-body-key-01")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+	first := do()
+	if first.Code != http.StatusOK {
+		t.Fatalf("first: %d %s", first.Code, first.Body.String()[:min(200, first.Body.Len())])
+	}
+	if first.Body.Len() <= maxIdempotentBody || !strings.Contains(first.Body.String(), payload) {
+		t.Fatalf("client body truncated: %d", first.Body.Len())
+	}
+	second := do()
+	if calls != 2 {
+		t.Fatalf("oversized response must not be stored for replay, calls=%d", calls)
+	}
+	if second.Body.Len() <= maxIdempotentBody || !strings.Contains(second.Body.String(), payload) {
+		t.Fatalf("retry body truncated: %d", second.Body.Len())
 	}
 }

@@ -115,12 +115,13 @@ type commentIn struct {
 }
 
 type transitionIn struct {
-	ID         string         `json:"id" jsonschema:"ticket id or number"`
-	To         string         `json:"to" jsonschema:"target status name"`
-	Comment    string         `json:"comment,omitempty" jsonschema:"why — several transitions refuse to run without it"`
-	Visibility string         `json:"visibility,omitempty" jsonschema:"public (default) or internal for a work note"`
-	Fields     map[string]any `json:"fields,omitempty" jsonschema:"fields to set as part of the move, e.g. assignee_id or custom.resolution_code"`
-	Confirm    bool           `json:"confirm,omitempty" jsonschema:"must be true for moves that resolve or close a ticket"`
+	ID              string         `json:"id" jsonschema:"ticket id or number"`
+	To              string         `json:"to" jsonschema:"target status name"`
+	Comment         string         `json:"comment,omitempty" jsonschema:"why — several transitions refuse to run without it"`
+	Visibility      string         `json:"visibility,omitempty" jsonschema:"public (default) or internal for a work note"`
+	Fields          map[string]any `json:"fields,omitempty" jsonschema:"fields to set as part of the move, e.g. assignee_id or custom.resolution_code"`
+	Confirm         bool           `json:"confirm,omitempty" jsonschema:"must be true for moves that resolve or close a ticket"`
+	ExpectedVersion *int           `json:"expected_version,omitempty" jsonschema:"fail if the ticket changed since you read it (optimistic lock); same as If-Match on POST /tickets/{id}/transition"`
 }
 
 type withdrawIn struct {
@@ -168,9 +169,9 @@ type ticketDetailOut struct {
 	Description     string               `json:"description,omitempty"`
 	CustomFields    map[string]any       `json:"custom_fields,omitempty"`
 	Timeline        map[string]any       `json:"timestamps,omitempty"`
-	Comments        []commentOut         `json:"comments,omitempty"`
-	Links           []linkOut            `json:"links,omitempty"`
-	CanTransitionTo []transitionStateOut `json:"can_transition_to,omitempty"`
+	Comments        []commentOut         `json:"comments"`
+	Links           []linkOut            `json:"links"`
+	CanTransitionTo []transitionStateOut `json:"can_transition_to"`
 	Applied         *transitionStateOut  `json:"applied,omitempty"`
 }
 
@@ -200,23 +201,23 @@ type transitionStateOut struct {
 
 type searchOut struct {
 	Count      int                `json:"count"`
-	Tickets    []ticketSummaryOut `json:"tickets,omitempty"`
+	Tickets    []ticketSummaryOut `json:"tickets"`
 	NextCursor string             `json:"next_cursor,omitempty"`
 	Sort       string             `json:"sort,omitempty"`
 }
 
 type queueOut struct {
 	OpenForMe  int64              `json:"open_for_me"`
-	Assigned   []ticketSummaryOut `json:"assigned_to_me,omitempty"`
-	Requested  []ticketSummaryOut `json:"requested_by_me,omitempty"`
-	Unassigned []ticketSummaryOut `json:"unassigned,omitempty"`
+	Assigned   []ticketSummaryOut `json:"assigned_to_me"`
+	Requested  []ticketSummaryOut `json:"requested_by_me"`
+	Unassigned []ticketSummaryOut `json:"unassigned"`
 }
 
 type bulkOut struct {
 	Requested int           `json:"requested"`
 	Succeeded int           `json:"succeeded"`
 	Failed    int           `json:"failed"`
-	Items     []bulkItemOut `json:"items,omitempty"`
+	Items     []bulkItemOut `json:"items"`
 }
 
 type bulkItemOut struct {
@@ -237,7 +238,7 @@ type schemaTypeOut struct {
 	DefaultStatus string          `json:"default_status"`
 	Statuses      []statusOut     `json:"statuses"`
 	Transitions   []transitionOut `json:"transitions"`
-	Fields        []fieldOut      `json:"fields,omitempty"`
+	Fields        []fieldOut      `json:"fields"`
 }
 
 type statusOut struct {

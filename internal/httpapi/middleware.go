@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -18,17 +20,25 @@ const headerRequestID = "X-Request-Id"
 
 type reqIDKey struct{}
 
-// RequestID assigns (or trusts, when from a trusted proxy) a request id and puts it in
-// the context and response headers.
-func RequestID(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := r.Header.Get(headerRequestID)
-		if !validRequestID(id) {
-			id = newRequestID()
-		}
-		w.Header().Set(headerRequestID, id)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), reqIDKey{}, id)))
-	})
+// RequestID assigns a request id and puts it in the context and response headers.
+// A client-supplied X-Request-Id is honored only when the immediate peer is a
+// trusted proxy; otherwise the header is ignored and a fresh id is generated.
+// Mount this outside Recoverer so a panic log can include the id.
+func RequestID(trusted []string) func(http.Handler) http.Handler {
+	nets := parseTrustedNets(trusted)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id := ""
+			if peerTrusted(r, nets) {
+				id = r.Header.Get(headerRequestID)
+			}
+			if !validRequestID(id) {
+				id = newRequestID()
+			}
+			w.Header().Set(headerRequestID, id)
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), reqIDKey{}, id)))
+		})
+	}
 }
 
 // RequestIDFrom returns the correlation id for logging.
@@ -59,38 +69,129 @@ func validRequestID(s string) bool {
 	return true
 }
 
-// RealIP resolves the client address from X-Forwarded-For when the immediate peer is a
-// trusted proxy, which matters for rate limiting and audit entries.
-func RealIP(trusted []string) func(http.Handler) http.Handler {
+// parseTrustedNets parses proxy CIDRs. A bare IP is a host route (/32 or /128).
+func parseTrustedNets(trusted []string) []*net.IPNet {
 	nets := make([]*net.IPNet, 0, len(trusted))
 	for _, c := range trusted {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
 		if !strings.Contains(c, "/") {
-			c += "/32"
+			ip := net.ParseIP(c)
+			if ip == nil {
+				continue
+			}
+			if ip.To4() != nil {
+				c += "/32"
+			} else {
+				c += "/128"
+			}
 		}
 		if _, n, err := net.ParseCIDR(c); err == nil {
 			nets = append(nets, n)
 		}
 	}
+	return nets
+}
+
+func ipTrusted(ip net.IP, nets []*net.IPNet) bool {
+	if ip == nil {
+		return false
+	}
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func peerIP(r *http.Request) net.IP {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return net.ParseIP(host)
+}
+
+func peerTrusted(r *http.Request, nets []*net.IPNet) bool {
+	return ipTrusted(peerIP(r), nets)
+}
+
+// clientFromForwarded walks X-Forwarded-For from the right and returns the
+// first hop that is not itself a trusted proxy. The leftmost entry is
+// client-supplied and must not be trusted.
+func clientFromForwarded(xff string, nets []*net.IPNet) string {
+	parts := strings.Split(xff, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		hop := strings.TrimSpace(parts[i])
+		ip := net.ParseIP(hop)
+		if ip == nil {
+			return ""
+		}
+		if ipTrusted(ip, nets) {
+			continue
+		}
+		return hop
+	}
+	return ""
+}
+
+// RealIP resolves the client address from X-Forwarded-For when the immediate
+// peer is a trusted proxy. Hops are read from the right so a client cannot
+// spoof the leftmost entry.
+func RealIP(trusted []string) func(http.Handler) http.Handler {
+	nets := parseTrustedNets(trusted)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			host, _, err := net.SplitHostPort(r.RemoteAddr)
-			if err == nil && len(nets) > 0 {
-				ip := net.ParseIP(host)
-				for _, n := range nets {
-					if ip != nil && n.Contains(ip) {
-						if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-							first := strings.TrimSpace(strings.Split(xff, ",")[0])
-							if net.ParseIP(first) != nil {
-								r.RemoteAddr = net.JoinHostPort(first, "0")
-							}
-						}
-						break
+			if peerTrusted(r, nets) {
+				if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+					if client := clientFromForwarded(xff, nets); client != "" {
+						r.RemoteAddr = net.JoinHostPort(client, "0")
 					}
 				}
 			}
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// streamPath is exempt from gzip and the request deadline: compression buffers
+// frames and a deadline kills long-lived streams. Prefix match covers SSE
+// subpaths and the /mcp streamable-HTTP transport.
+func streamPath(path string) bool {
+	return strings.HasPrefix(path, "/api/v1/events/stream") || strings.HasPrefix(path, "/mcp")
+}
+
+// redactedQueryKeys are OIDC callback parameters that must not land in access logs.
+var redactedQueryKeys = map[string]struct{}{
+	"code": {}, "state": {}, "token": {}, "access_token": {},
+}
+
+func redactQuery(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	q, err := url.ParseQuery(raw)
+	if err != nil {
+		return raw
+	}
+	changed := false
+	for k, vs := range q {
+		if _, ok := redactedQueryKeys[k]; !ok {
+			continue
+		}
+		for i := range vs {
+			vs[i] = "REDACTED"
+		}
+		q[k] = vs
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
+	return q.Encode()
 }
 
 // statusWriter records the status code and size for access logging.
@@ -132,7 +233,7 @@ func AccessLog(logger *slog.Logger) func(http.Handler) http.Handler {
 			logger.Info("http",
 				"method", r.Method,
 				"path", r.URL.Path,
-				"query", r.URL.RawQuery,
+				"query", redactQuery(r.URL.RawQuery),
 				"status", sw.status,
 				"bytes", sw.bytes,
 				"duration_ms", time.Since(start).Milliseconds(),
@@ -200,6 +301,18 @@ func MaxBody(limit int64) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// writeTooLarge answers 413 when http.MaxBytesReader rejected the body.
+// Other read errors return false so the caller can keep its own mapping.
+func writeTooLarge(w http.ResponseWriter, r *http.Request, err error) bool {
+	var too *http.MaxBytesError
+	if !errors.As(err, &too) {
+		return false
+	}
+	writeProblem(w, r, http.StatusRequestEntityTooLarge, "body_too_large",
+		fmt.Sprintf("request body exceeds %d bytes", too.Limit))
+	return true
 }
 
 // writeProblem renders an RFC 9457 style error body.

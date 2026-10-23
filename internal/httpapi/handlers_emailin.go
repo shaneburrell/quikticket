@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"net/http"
-	"strconv"
 )
 
 // handleEmailIngestions lists the inbound e-mail ledger (what arrived, what
@@ -13,7 +12,10 @@ func (s *Server) handleEmailIngestions(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, http.StatusNotFound, "not_found", "e-mail gateway not mounted")
 		return
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	limit, ok := queryInt(w, r, "limit")
+	if !ok {
+		return
+	}
 	items, err := s.EmailIn.ListIngestions(r.Context(), limit)
 	if err != nil {
 		fail(w, r, s, err)

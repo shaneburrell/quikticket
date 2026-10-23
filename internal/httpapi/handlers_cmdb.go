@@ -72,8 +72,14 @@ func (s *Server) handleCITypeDelete(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCISearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit, ok := queryInt(w, r, "limit")
+	if !ok {
+		return
+	}
+	offset, ok := queryInt(w, r, "offset")
+	if !ok {
+		return
+	}
 	owner, err := ownerFilter(q.Get("owner"), s.actorID(r))
 	if err != nil {
 		writeProblem(w, r, http.StatusBadRequest, "invalid_filter", err.Error())
@@ -281,8 +287,14 @@ func (s *Server) handleCIActiveWindows(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAssetsSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit, ok := queryInt(w, r, "limit")
+	if !ok {
+		return
+	}
+	offset, ok := queryInt(w, r, "offset")
+	if !ok {
+		return
+	}
 	assets, total, err := s.CMDB.SearchAssets(r.Context(), q.Get("q"), q.Get("status"), q.Get("class"), limit, offset)
 	if err != nil {
 		failCMDB(w, r, s, err)

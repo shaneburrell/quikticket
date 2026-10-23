@@ -114,7 +114,11 @@ func (s *Server) handleTicketSLA(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSLATimers(w http.ResponseWriter, r *http.Request) {
 	limit := 50
 	if l := r.URL.Query().Get("limit"); l != "" {
-		if n, err := strconv.Atoi(l); err == nil {
+		n, ok := queryInt(w, r, "limit")
+		if !ok {
+			return
+		}
+		if n > 0 {
 			limit = n
 		}
 	}

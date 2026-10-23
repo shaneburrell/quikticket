@@ -78,19 +78,20 @@ func registerChangeTools(s *mcp.Server, deps Deps) {
 		Description: "List changes with filters: state (draft|assess|schedule|approve|implement|verify|review|closed|cancelled), kind, risk, ci, free-text q. Requires change:read.",
 		Annotations: &mcp.ToolAnnotations{Title: "Search changes", ReadOnlyHint: true},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in struct {
-		Q     string `json:"q,omitempty"`
-		State string `json:"state,omitempty"`
-		Kind  string `json:"kind,omitempty"`
-		Risk  string `json:"risk,omitempty"`
-		CI    string `json:"ci,omitempty"`
-		Limit int    `json:"limit,omitempty"`
+		Q      string `json:"q,omitempty"`
+		State  string `json:"state,omitempty"`
+		Kind   string `json:"kind,omitempty"`
+		Risk   string `json:"risk,omitempty"`
+		CI     string `json:"ci,omitempty"`
+		Limit  int    `json:"limit,omitempty"`
+		Offset int    `json:"offset,omitempty" jsonschema:"rows to skip; pair with limit to page"`
 	}) (*mcp.CallToolResult, changeSearchOut, error) {
 		c, err := deps.caller(ctx, req)
 		if err != nil {
 			return nil, changeSearchOut{}, err
 		}
 		cs, total, err := deps.Change.Search(c.Context(ctx), repo.ChangeFilter{
-			Q: in.Q, State: in.State, Kind: in.Kind, Risk: in.Risk, CI: in.CI, Limit: in.Limit,
+			Q: in.Q, State: in.State, Kind: in.Kind, Risk: in.Risk, CI: in.CI, Limit: in.Limit, Offset: in.Offset,
 		})
 		if err != nil {
 			return toolErrorOut(errText(err)), changeSearchOut{}, nil
@@ -242,6 +243,9 @@ func registerChangeTools(s *mcp.Server, deps Deps) {
 		}
 		if rep.Windows == nil {
 			rep.Windows = []repo.ConflictWindow{}
+		}
+		if rep.Freezes == nil {
+			rep.Freezes = []repo.ChangeFreezeWindow{}
 		}
 		if rep.Overlapping == nil {
 			rep.Overlapping = []struct {
@@ -499,7 +503,7 @@ type approvalOut struct {
 
 type conflictOut struct {
 	Windows     []repo.ConflictWindow     `json:"windows"`
-	Freezes     []repo.ChangeFreezeWindow `json:"freezes,omitempty"`
+	Freezes     []repo.ChangeFreezeWindow `json:"freezes"`
 	Overlapping []struct {
 		Number       string     `json:"number"`
 		ShortDesc    string     `json:"short_description"`

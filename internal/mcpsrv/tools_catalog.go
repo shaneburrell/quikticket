@@ -97,15 +97,16 @@ func registerCatalogTools(s *mcp.Server, deps Deps) {
 		Description: "List orders: state filter (pending_approval|fulfillment|fulfilled|rejected|cancelled), mine=true for the caller's own. Requires catalog:read.",
 		Annotations: &mcp.ToolAnnotations{Title: "Search orders", ReadOnlyHint: true},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in struct {
-		State string `json:"state,omitempty"`
-		Mine  bool   `json:"mine,omitempty"`
-		Limit int    `json:"limit,omitempty"`
+		State  string `json:"state,omitempty"`
+		Mine   bool   `json:"mine,omitempty"`
+		Limit  int    `json:"limit,omitempty"`
+		Offset int    `json:"offset,omitempty" jsonschema:"rows to skip; pair with limit to page"`
 	}) (*mcp.CallToolResult, catalogSearchOut, error) {
 		c, err := deps.caller(ctx, req)
 		if err != nil {
 			return nil, catalogSearchOut{}, err
 		}
-		orders, total, err := deps.Catalog.Search(c.Context(ctx), catalog.OrderFilter{State: in.State, Mine: in.Mine, Limit: in.Limit})
+		orders, total, err := deps.Catalog.Search(c.Context(ctx), catalog.OrderFilter{State: in.State, Mine: in.Mine, Limit: in.Limit, Offst: in.Offset})
 		if err != nil {
 			return toolErrorOut(errText(err)), catalogSearchOut{}, nil
 		}

@@ -56,6 +56,9 @@ func writeTicketError(w http.ResponseWriter, r *http.Request, err error) bool {
 func decodeJSON(w http.ResponseWriter, r *http.Request, out any) bool {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
 	if err != nil {
+		if writeTooLarge(w, r, err) {
+			return false
+		}
 		writeProblem(w, r, http.StatusBadRequest, "invalid_json", "body too large or unreadable")
 		return false
 	}
@@ -83,6 +86,21 @@ func hasEscapedNUL(b []byte) bool {
 		}
 	}
 	return false
+}
+
+// queryInt parses an optional integer query parameter. An absent value is 0.
+// A present non-integer writes 400 invalid_filter and returns false.
+func queryInt(w http.ResponseWriter, r *http.Request, name string) (int, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return 0, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "invalid_filter", name+" must be an integer")
+		return 0, false
+	}
+	return n, true
 }
 
 // handleTicketSchema publishes types, workflow and fields: the contract an agent reads
@@ -389,10 +407,22 @@ func (s *Server) handleTransition(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	ticket, view, err := s.Tickets.Transition(r.Context(), chi.URLParam(r, "id"), tickets.TransitionInput{
+	in := tickets.TransitionInput{
 		To: body.To, Comment: body.Comment, Visibility: body.Visibility,
 		Fields: body.Fields, ExpectedVersion: body.ExpectedVersion,
-	})
+	}
+	// If-Match supplies the optimistic lock when the body omitted expected_version,
+	// matching PATCH /tickets/{id}.
+	if body.ExpectedVersion == nil {
+		if v, ok, malformed := ifMatchVersion(r.Header.Get("If-Match")); malformed {
+			writeProblem(w, r, http.StatusBadRequest, "invalid_precondition",
+				`If-Match must be a version number or the ticket ETag, e.g. 4 or W/"v4"`)
+			return
+		} else if ok {
+			in.ExpectedVersion = &v
+		}
+	}
+	ticket, view, err := s.Tickets.Transition(r.Context(), chi.URLParam(r, "id"), in)
 	if err != nil {
 		if !writeTicketError(w, r, err) {
 			s.serverError(w, r, err)
@@ -619,11 +649,9 @@ func (s *Server) handleBulkTickets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMyQueue(w http.ResponseWriter, r *http.Request) {
-	limit := 0
-	if raw := r.URL.Query().Get("limit"); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil {
-			limit = n
-		}
+	limit, ok := queryInt(w, r, "limit")
+	if !ok {
+		return
 	}
 	queue, err := s.Tickets.MyQueue(r.Context(), limit)
 	if err != nil {
@@ -645,6 +673,9 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 	)
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 		if err := r.ParseMultipartForm(tickets.MaxAttachmentBytes); err != nil {
+			if writeTooLarge(w, r, err) {
+				return
+			}
 			writeProblem(w, r, http.StatusBadRequest, "invalid_upload", err.Error())
 			return
 		}
@@ -666,6 +697,9 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 	}
 	att, err := s.Tickets.PutAttachment(r.Context(), chi.URLParam(r, "id"), name, mime, body)
 	if err != nil {
+		if writeTooLarge(w, r, err) {
+			return
+		}
 		if !writeTicketError(w, r, err) {
 			s.serverError(w, r, err)
 		}
