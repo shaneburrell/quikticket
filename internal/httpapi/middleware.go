@@ -230,16 +230,34 @@ func AccessLog(logger *slog.Logger) func(http.Handler) http.Handler {
 			start := time.Now()
 			sw := &statusWriter{ResponseWriter: w}
 			next.ServeHTTP(sw, r)
-			logger.Info("http",
+			ray := r.Header.Get("CF-Ray")
+			client := r.Header.Get("CF-Connecting-IP")
+			if client == "" {
+				client = r.RemoteAddr
+			}
+			colo := ""
+			if i := strings.LastIndex(ray, "-"); i >= 0 {
+				colo = ray[i+1:]
+			}
+			logger.Info("access",
+				"log_type", "access",
+				"source", "origin",
+				"app", "quikticket",
+				"sampled", false,
 				"method", r.Method,
+				"host", r.Host,
 				"path", r.URL.Path,
 				"query", redactQuery(r.URL.RawQuery),
 				"status", sw.status,
 				"bytes", sw.bytes,
 				"duration_ms", time.Since(start).Milliseconds(),
+				"client_ip", client,
 				"remote", r.RemoteAddr,
 				"request_id", RequestIDFrom(r.Context()),
 				"user_agent", r.UserAgent(),
+				"ray_id", ray,
+				"country", r.Header.Get("CF-IPCountry"),
+				"colo", colo,
 			)
 		})
 	}
