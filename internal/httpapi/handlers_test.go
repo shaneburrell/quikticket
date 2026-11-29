@@ -95,8 +95,8 @@ func TestOpsEndpoints(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("stats status = %d", resp.StatusCode)
 	}
-	if _, ok := body["postgres"]; !ok {
-		t.Errorf("stats missing postgres version: %v", body)
+	if _, ok := body["tenants"]; !ok {
+		t.Errorf("stats missing tenant count: %v", body)
 	}
 }
 

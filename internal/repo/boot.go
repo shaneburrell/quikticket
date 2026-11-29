@@ -10,19 +10,15 @@ import (
 
 // Snapshot describes whether the database is migrated and seeded.
 type Snapshot struct {
-	Postgres    string `json:"postgres"`
-	Tenants     int64  `json:"tenants"`
-	Users       int64  `json:"users"`
-	Memberships int64  `json:"memberships"`
-	Seeded      bool   `json:"seeded"`
+	Tenants     int64 `json:"tenants"`
+	Users       int64 `json:"users"`
+	Memberships int64 `json:"memberships"`
+	Seeded      bool  `json:"seeded"`
 }
 
 // BootStats reads cheap counts used by /api/v1/stats and the smoke tests.
 func BootStats(ctx context.Context, pool *pgxpool.Pool) (Snapshot, error) {
 	var s Snapshot
-	if err := pool.QueryRow(ctx, "SELECT current_setting('server_version')").Scan(&s.Postgres); err != nil {
-		return s, err
-	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM tenants`).Scan(&s.Tenants); err != nil {
 		return s, err
 	}

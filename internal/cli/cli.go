@@ -520,7 +520,6 @@ func runDoctor(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("stats: %w", err)
 	}
-	fmt.Printf("postgres            %s\n", stats.Postgres)
 	fmt.Printf("data                tenants=%d users=%d memberships=%d seeded=%t\n",
 		stats.Tenants, stats.Users, stats.Memberships, stats.Seeded)
 	if len(cfg.Security.TrustedProxies) == 0 {

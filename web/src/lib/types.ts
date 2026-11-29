@@ -6,7 +6,6 @@ export interface VersionInfo {
 }
 
 export interface Stats {
-	postgres: string;
 	tenants: number;
 	users: number;
 	memberships: number;

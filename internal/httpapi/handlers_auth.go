@@ -222,7 +222,8 @@ func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
 	actor, _ := tenant.FromContext(r.Context())
 	tokens, err := repo.NewIdentity(s.Pool).ListAPITokens(r.Context(), actor.TenantID)
 	if err != nil {
-		writeProblem(w, r, http.StatusBadGateway, "db_error", err.Error())
+		s.Logger.Error("list tokens failed", "err", err, "request_id", RequestIDFrom(r.Context()))
+		writeProblem(w, r, http.StatusBadGateway, "db_error", "the database could not be queried")
 		return
 	}
 	type view struct {
@@ -255,7 +256,8 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, r, http.StatusNotFound, "token_not_found", "no active token with that id")
 			return
 		}
-		writeProblem(w, r, http.StatusBadGateway, "db_error", err.Error())
+		s.Logger.Error("revoke token failed", "err", err, "request_id", RequestIDFrom(r.Context()))
+		writeProblem(w, r, http.StatusBadGateway, "db_error", "the database could not be queried")
 		return
 	}
 	if s.Audit != nil {
@@ -315,7 +317,8 @@ func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
 	id, err := repo.NewIdentity(s.Pool).CreateInvite(r.Context(), actor.TenantID, in.Email, in.Role,
 		authn.HashToken(secret), actor.UserID, expires)
 	if err != nil {
-		writeProblem(w, r, http.StatusBadGateway, "db_error", err.Error())
+		s.Logger.Error("create invite failed", "err", err, "request_id", RequestIDFrom(r.Context()))
+		writeProblem(w, r, http.StatusBadGateway, "db_error", "the database could not be queried")
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{

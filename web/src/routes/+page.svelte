@@ -420,9 +420,11 @@
 			<div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
 				<div class="card bg-base-200">
 					<div class="card-body">
-						<h3 class="card-title text-sm opacity-70">PostgreSQL</h3>
-						<p class="text-2xl font-semibold">{data.stats?.postgres ?? '—'}</p>
-						<p class="text-xs opacity-60">{data.db?.dependencies?.postgres === 'ok' ? 'ready' : 'not ready'}</p>
+						<h3 class="card-title text-sm opacity-70">Database</h3>
+						<p class="text-2xl font-semibold">
+							{data.db?.dependencies?.postgres === 'ok' ? 'ready' : 'not ready'}
+						</p>
+						<p class="text-xs opacity-60">readiness from GET /readyz</p>
 					</div>
 				</div>
 				<div class="card bg-base-200">

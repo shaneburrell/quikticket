@@ -45,7 +45,7 @@ func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) 
 
 // handleHealthz is liveness: the process is up and the mux is serving.
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": version.Version})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
 
 // handleReadyz is readiness: the database answers.
@@ -53,7 +53,8 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	err := db.Ready(r.Context(), s.Pool)
 	if err != nil {
 		s.Metrics.ProbesOK.WithLabelValues("postgres").Set(0)
-		writeProblem(w, r, http.StatusServiceUnavailable, "db_unreachable", err.Error())
+		s.Logger.Error("readiness probe failed", "err", err, "request_id", RequestIDFrom(r.Context()))
+		writeProblem(w, r, http.StatusServiceUnavailable, "db_unreachable", "the database is not reachable")
 		return
 	}
 	s.Metrics.ProbesOK.WithLabelValues("postgres").Set(1)
