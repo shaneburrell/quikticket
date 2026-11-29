@@ -58,6 +58,7 @@ func TestLoadRequiresDatabase(t *testing.T) {
 func TestLoadProductionGuards(t *testing.T) {
 	t.Run("rejects dev session secret", func(t *testing.T) {
 		setenv(t, map[string]string{"QUIK_ENV": "prod", "QUIK_PUBLIC_URL": "https://qt.example.com"})
+		t.Setenv("QUIK_SESSION_SECRET", "")
 		if _, err := Load(); err == nil {
 			t.Fatal("expected error: prod must set QUIK_SESSION_SECRET")
 		}
