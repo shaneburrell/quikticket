@@ -22,6 +22,7 @@
 		/`([^`\n]+)`|\*\*(?!\s)(.+?)\*\*|__(?!\s)(.+?)__|\*(?![\s*])(.+?)\*|(?<![\w])_(?![\s_])(.+?)_(?![\w])|\[([^\]\n]+)\]\(([^)\s]+)\)/g;
 
 	export function safeHref(href: string): string | null {
+		if (/\\|%5[cC]/.test(href)) return null;
 		return /^https?:\/\/[^\s]+$/i.test(href) || /^\/(?!\/)[^\s]*$/.test(href) ? href : null;
 	}
 

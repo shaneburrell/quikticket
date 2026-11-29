@@ -18,11 +18,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/shaneburrell/quikticket/internal/authn"
+	"github.com/shaneburrell/quikticket/internal/notify"
 	"github.com/shaneburrell/quikticket/internal/repo"
 	"github.com/shaneburrell/quikticket/internal/storage"
 )
@@ -258,11 +258,11 @@ func (s *Server) oidcDiscover(ctx context.Context) (oidcEndpoints, error) {
 	issuer := strings.TrimRight(strings.TrimSpace(s.Cfg.OIDC.Issuer), "/")
 	var zero oidcEndpoints
 	u, err := url.Parse(issuer)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return zero, errors.New("oidc issuer must be an http(s) URL")
+	if err != nil || u.Host == "" || u.Scheme != "https" {
+		return zero, errors.New("oidc issuer must be an https URL")
 	}
-	if s.Cfg.Env == "prod" && u.Scheme != "https" {
-		return zero, errors.New("oidc issuer must be https in production")
+	if u.User != nil {
+		return zero, errors.New("oidc issuer must not embed credentials")
 	}
 	var disc oidcEndpoints
 	if err := s.oidcGetJSON(ctx, issuer+"/.well-known/openid-configuration", "", &disc); err != nil {
@@ -271,7 +271,29 @@ func (s *Server) oidcDiscover(ctx context.Context) (oidcEndpoints, error) {
 	if disc.AuthorizationEndpoint == "" || disc.TokenEndpoint == "" || disc.UserinfoEndpoint == "" {
 		return zero, errors.New("oidc discovery is missing an endpoint")
 	}
+	for _, ep := range []string{disc.AuthorizationEndpoint, disc.TokenEndpoint, disc.UserinfoEndpoint} {
+		if err := s.oidcValidateEndpoint(u, ep); err != nil {
+			return zero, err
+		}
+	}
 	return disc, nil
+}
+
+func (s *Server) oidcValidateEndpoint(issuer *url.URL, endpoint string) error {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil || u.Host == "" {
+		return errors.New("oidc endpoint is not a valid URL")
+	}
+	if u.Scheme != "https" {
+		return errors.New("oidc endpoint must be https")
+	}
+	if u.User != nil {
+		return errors.New("oidc endpoint must not embed credentials")
+	}
+	if !strings.EqualFold(u.Host, issuer.Host) {
+		return errors.New("oidc endpoint host does not match issuer")
+	}
+	return nil
 }
 
 func (s *Server) oidcEmail(ctx context.Context, code string) (string, error) {
@@ -303,7 +325,7 @@ func (s *Server) oidcEmail(ctx context.Context, code string) (string, error) {
 	if err := s.oidcGetJSON(ctx, disc.UserinfoEndpoint, token.AccessToken, &info); err != nil {
 		return "", err
 	}
-	if info.EmailVerified != nil && !*info.EmailVerified {
+	if info.EmailVerified == nil || !*info.EmailVerified {
 		return "", errors.New("oidc email is not verified")
 	}
 	if strings.TrimSpace(info.Email) == "" {
@@ -335,7 +357,11 @@ func (s *Server) oidcPostForm(ctx context.Context, endpoint string, form url.Val
 }
 
 func (s *Server) oidcDo(req *http.Request, dest any) error {
-	client := &http.Client{Timeout: 10 * time.Second}
+	allowPrivate := false
+	if s.Cfg != nil {
+		allowPrivate = s.Cfg.Notify.AllowPrivateWebhooks
+	}
+	client := notify.GuardedHTTPClient(allowPrivate)
 	res, err := client.Do(req)
 	if err != nil {
 		return err

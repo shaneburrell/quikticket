@@ -387,7 +387,7 @@ func TestIngestIgnoresAutoReplies(t *testing.T) {
 	}
 }
 
-func TestIngestReplyThreadsOntoExistingTicketAndAddsCCWatchers(t *testing.T) {
+func TestIngestReplyThreadsOntoExistingTicketIgnoresCC(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	sender := fmt.Sprintf("alice.%s@example.test", e.suffix)
@@ -437,7 +437,7 @@ func TestIngestReplyThreadsOntoExistingTicketAndAddsCCWatchers(t *testing.T) {
 		t.Errorf("unexpected threaded comment body: %q", body)
 	}
 
-	// Verify CC'd colleague was added as a watcher on the ticket.
+	// Cc lines must not auto-watch tickets; that would let forged headers add observers.
 	var watcherCount int
 	if err := e.pool.QueryRow(ctx, `
 		SELECT count(*) FROM ticket_participants tp
@@ -446,8 +446,49 @@ func TestIngestReplyThreadsOntoExistingTicketAndAddsCCWatchers(t *testing.T) {
 		ticketID, strings.ToLower(ccColleague)).Scan(&watcherCount); err != nil {
 		t.Fatal(err)
 	}
-	if watcherCount != 1 {
-		t.Errorf("expected CC address %s to be watching ticket %s, count=%d", ccColleague, number, watcherCount)
+	if watcherCount != 0 {
+		t.Errorf("CC address %s must not become a watcher on ticket %s, count=%d", ccColleague, number, watcherCount)
+	}
+}
+
+func TestIngestAdminFromWithoutDMARCCannotCommentOnForeignTicket(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	requester := fmt.Sprintf("victim.%s@example.test", e.suffix)
+	initial := []byte("From: " + requester + "\r\n" +
+		"Message-Id: <victim-" + e.suffix + "@example.test>\r\n" +
+		"Subject: Payroll glitch\r\n\r\nplease fix my paycheck\r\n")
+	ticketID, err := e.svc.Ingest(ctx, e.tenantID, initial, 301, "INBOX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var number string
+	if err := e.pool.QueryRow(ctx, `SELECT number FROM tickets WHERE id = $1`, ticketID).Scan(&number); err != nil {
+		t.Fatal(err)
+	}
+	var adminEmail string
+	if err := e.pool.QueryRow(ctx,
+		`SELECT email FROM users WHERE display_name = 'Admin' AND email LIKE $1`,
+		"%"+e.suffix+"%").Scan(&adminEmail); err != nil {
+		t.Fatal(err)
+	}
+	spoof := []byte("From: " + adminEmail + "\r\n" +
+		"Message-Id: <admin-spoof-" + e.suffix + "@example.test>\r\n" +
+		"In-Reply-To: <ticket-" + strings.ToLower(number) + "@quikticket.local>\r\n" +
+		"Subject: Re: [" + number + "] Payroll glitch\r\n\r\nstaff comment via forged From\r\n")
+	otherID, err := e.svc.Ingest(ctx, e.tenantID, spoof, 302, "INBOX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherID == ticketID {
+		t.Fatal("spoofed admin From must not append a comment to another user's ticket without DMARC")
+	}
+	var comments int
+	if err := e.pool.QueryRow(ctx, `SELECT count(*) FROM ticket_comments WHERE ticket_id = $1`, ticketID).Scan(&comments); err != nil {
+		t.Fatal(err)
+	}
+	if comments != 0 {
+		t.Fatalf("foreign ticket gained %d comments from spoofed admin mail", comments)
 	}
 }
 

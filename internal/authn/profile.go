@@ -476,6 +476,10 @@ func (s *Service) SessionForEmail(ctx context.Context, email string) (LoginResul
 	if !member.IsActive {
 		return zero, repo.ErrNoMembership
 	}
+	// OIDC proves identity at the IdP, not possession of a TOTP factor.
+	if err := s.requireMFA(ctx, user.ID, ""); err != nil {
+		return zero, err
+	}
 	res, err := s.issueSession(ctx, s.ident(), user, member)
 	if err != nil {
 		return zero, err

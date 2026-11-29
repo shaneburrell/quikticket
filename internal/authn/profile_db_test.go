@@ -312,6 +312,10 @@ func TestProfilePasswordSessionsDB(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := svc.SessionForEmail(ctx, email); !errors.Is(err, ErrMFARequired) {
+		t.Fatalf("oidc session with enrolled MFA must require TOTP: %v", err)
+	}
+	cfg.Flags.MFA = false
 	res, err := svc.SessionForEmail(ctx, email)
 	if err != nil {
 		t.Fatal(err)
@@ -319,6 +323,7 @@ func TestProfilePasswordSessionsDB(t *testing.T) {
 	if res.SessionToken == "" || res.Actor.UserID != userID {
 		t.Fatalf("oidc session = %+v", res.Actor)
 	}
+	cfg.Flags.MFA = true
 }
 
 func insertSession(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tenantID, userID string) string {

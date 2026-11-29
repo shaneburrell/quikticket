@@ -41,6 +41,11 @@ type Inbound struct {
 	// sends notifications would otherwise ping-pong until someone's mailbox
 	// quota becomes the outage report.
 	IsAutoReply bool
+	// DMARCPass is true when an Authentication-Results header reports dmarc=pass
+	// with a header.from domain aligned to From. Inbound gateways may treat the
+	// sender as their real tenant role only when this is set — otherwise From is
+	// untrusted data.
+	DMARCPass bool
 }
 
 // Sentinel errors let a caller distinguish "this mail is incomplete" (a real
@@ -72,6 +77,7 @@ func ParseInbound(raw []byte) (Inbound, error) {
 		in.From = strings.ToLower(from.Address)
 		in.FromName = strings.TrimSpace(from.Name)
 	}
+	in.DMARCPass = DMARCPassAligned(in.From, msg.Header)
 	if ccRaw := strings.TrimSpace(msg.Header.Get("Cc")); ccRaw != "" {
 		if addrs, err := mail.ParseAddressList(ccRaw); err == nil {
 			seenCC := map[string]bool{in.From: true}

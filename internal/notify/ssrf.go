@@ -73,6 +73,12 @@ func ValidateWebhookURL(raw string, allowPrivate bool) error {
 	return nil
 }
 
+// GuardedHTTPClient returns an HTTP client whose dial step refuses any target
+// resolving to a non-public address. allowPrivate is the dev escape hatch.
+func GuardedHTTPClient(allowPrivate bool) *http.Client {
+	return ssrfGuardedClient(allowPrivate)
+}
+
 // ssrfGuardedClient returns an HTTP client whose dial step refuses any target
 // resolving to a non-public address. allowPrivate is the dev escape hatch.
 func ssrfGuardedClient(allowPrivate bool) *http.Client {

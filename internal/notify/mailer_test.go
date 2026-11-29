@@ -107,6 +107,25 @@ func TestSTARTTLSOnSubmissionPort(t *testing.T) {
 	}
 }
 
+func TestSendFailsWithoutSTARTTLSWhenAuthConfigured(t *testing.T) {
+	ln := listenLocal(t)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		readPlainSMTP(c)
+	}()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	m := &Mailer{host: "127.0.0.1", port: port, from: "qt@example.test",
+		user: "smtp-user", pass: "secret", timeout: 2 * time.Second}
+	if err := m.Send("user@example.test", "subj", "body"); err == nil {
+		t.Fatal("authenticated SMTP without STARTTLS must fail")
+	} else if !strings.Contains(err.Error(), "STARTTLS") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestSendPlainWhenSTARTTLSAbsent(t *testing.T) {
 	ln := listenLocal(t)
 	type transcript struct{ data, cmds string }

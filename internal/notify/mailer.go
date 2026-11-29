@@ -151,7 +151,11 @@ func (m *Mailer) deliver(client *smtp.Client, target, msg string, startTLS bool)
 		return err
 	}
 	if startTLS {
-		if ok, _ := client.Extension("STARTTLS"); ok {
+		ok, _ := client.Extension("STARTTLS")
+		if m.user != "" && !ok {
+			return errors.New("smtp: STARTTLS required when authentication is configured")
+		}
+		if ok {
 			if err := client.StartTLS(&tls.Config{ServerName: m.host}); err != nil {
 				return err
 			}

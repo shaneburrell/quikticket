@@ -254,38 +254,27 @@ func (s *Service) Ingest(ctx context.Context, tenantID string, raw []byte, uid u
 		if err != nil {
 			return recordFailure(fmt.Sprintf("ensure requester %q", msg.from), "requester: "+err.Error())
 		}
-		role, permissions, err := r.MembershipAuthorization(ctx, tenantID, userID)
-		if err != nil {
-			return err
-		}
 		name := msg.fromName
 		if name == "" {
 			name = msg.from
 		}
-		actor := tenant.Actor{UserID: userID, TenantID: tenantID, Role: role,
+		// From is trivially spoofable. Act as requester unless the MTA vouched
+		// for the address with a passing, aligned DMARC result.
+		actor := tenant.Actor{UserID: userID, TenantID: tenantID, Role: tenant.RoleRequester,
 			Email: msg.from, Name: name, Via: "emailin"}
-		identityGrant := authz.GrantFor(actor, permissions)
+		identityGrant := authz.GrantFor(actor, nil)
+		if msg.dmarcPass {
+			role, permissions, err := r.MembershipAuthorization(ctx, tenantID, userID)
+			if err != nil {
+				return err
+			}
+			actor.Role = role
+			identityGrant = authz.GrantFor(actor, permissions)
+		}
 		threadCtx := authz.WithGrant(tenant.WithActor(ctx, actor), identityGrant)
 		threadCtx = db.WithTenant(threadCtx, tenantID)
-
-		createActor := actor
-		createGrant := identityGrant
-		if !createGrant.Allows(authz.TicketsCreate) {
-			// Inbound mail is itself a requester create channel. Preserve the
-			// sender's real authority for replies, but use requester capability
-			// only for filing a new or follow-up ticket.
-			createActor.Role = tenant.RoleRequester
-			createGrant = authz.GrantFor(createActor, nil)
-		}
-		createCtx := authz.WithGrant(tenant.WithActor(ctx, createActor), createGrant)
+		createCtx := authz.WithGrant(tenant.WithActor(ctx, actor), identityGrant)
 		createCtx = db.WithTenant(createCtx, tenantID)
-
-		var watcherIDs []string
-		for _, ccAddr := range msg.cc {
-			if ccUID, err := r.EnsureRequester(ctx, tenantID, ccAddr, ""); err == nil && ccUID != "" && ccUID != userID {
-				watcherIDs = append(watcherIDs, ccUID)
-			}
-		}
 
 		// Reply threading: if the message references an existing ticket via
 		// In-Reply-To, References, or [INC-123] in the subject, append as a
@@ -312,9 +301,6 @@ func (s *Service) Ingest(ctx context.Context, tenantID string, raw []byte, uid u
 					// this as an unrelated inbound message and file a new ticket.
 					goto createStandalone
 				}
-				for _, wid := range watcherIDs {
-					_ = tRepo.WatchTicket(ctx, tenantID, existing.ID, wid)
-				}
 				if existing.StatusCategory != "closed" && existing.StatusCategory != "canceled" {
 					if _, err := s.tickets.AddComment(threadCtx, existing.ID, msg.body, "public", "comment"); err != nil {
 						return recordFailure("comment on ticket", err.Error())
@@ -334,7 +320,6 @@ func (s *Service) Ingest(ctx context.Context, tenantID string, raw []byte, uid u
 					Title:       titleOr(msg.subject),
 					Description: msg.body,
 					RequesterID: userID,
-					Watchers:    watcherIDs,
 					Source:      "email",
 				})
 				if err != nil {
@@ -358,7 +343,6 @@ func (s *Service) Ingest(ctx context.Context, tenantID string, raw []byte, uid u
 			Title:       titleOr(msg.subject),
 			Description: msg.body,
 			RequesterID: userID,
-			Watchers:    watcherIDs,
 			Source:      "email", // the column has reserved this value since day 3
 		})
 		if err != nil {
@@ -433,6 +417,7 @@ type parsedMail struct {
 	ticketRef   string
 	attachments []notify.InboundAttachment
 	isAutoReply bool
+	dmarcPass   bool
 }
 
 // parseMessage reuses the notify package's RFC-822 parser (same one the REST
@@ -448,7 +433,7 @@ func parseMessage(raw []byte) (parsedMail, error) {
 		return parsedMail{
 			messageID: in.MessageID, from: in.From, fromName: in.FromName, cc: in.CC,
 			subject: in.Subject, body: capBody(in.Body), ticketRef: in.TicketRef,
-			attachments: in.Attachments, isAutoReply: in.IsAutoReply,
+			attachments: in.Attachments, isAutoReply: in.IsAutoReply, dmarcPass: in.DMARCPass,
 		}, nil
 	case errors.Is(err, notify.ErrNoSubject), errors.Is(err, notify.ErrNoBody):
 		body := strings.TrimSpace(in.Body)
@@ -459,7 +444,7 @@ func parseMessage(raw []byte) (parsedMail, error) {
 			messageID: in.MessageID, from: in.From, fromName: in.FromName, cc: in.CC,
 			subject: in.Subject, // titleOr() renders "" as "(no subject)"
 			body:    capBody(body), ticketRef: in.TicketRef,
-			attachments: in.Attachments, isAutoReply: in.IsAutoReply,
+			attachments: in.Attachments, isAutoReply: in.IsAutoReply, dmarcPass: in.DMARCPass,
 		}, nil
 	default:
 		// Not headers we can read at all: file the bytes so a weird
