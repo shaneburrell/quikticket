@@ -1,5 +1,5 @@
 # --- build stage -----------------------------------------------------------------
-FROM golang:1.27.3-alpine AS build
+FROM golang:1.27.4-alpine AS build
 
 RUN apk add --no-cache ca-certificates tzdata git
 
@@ -27,7 +27,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
 RUN mkdir -p /out/rootfs/var/lib/quikticket/attachments && chown -R 65532:65532 /out/rootfs/var
 
 # --- test stage ------------------------------------------------------------------
-FROM golang:1.27.3-alpine AS test
+FROM golang:1.27.4-alpine AS test
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
