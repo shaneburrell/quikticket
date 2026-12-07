@@ -267,7 +267,13 @@ test('sla calendars: create, edit hours, add exception, delete', async ({ browse
 	await expect(banner(mp, 'success')).toContainText(holiday);
 	await expect(cal.locator('li').filter({ hasText: holiday })).toBeVisible();
 
+	// Delete is gated by the shared ConfirmDialog; without confirming, the
+	// previous exception banner stays and the calendar is not removed.
 	await cal.getByRole('button', { name: `Delete ${name}` }).click();
+	const confirm = mp.getByRole('dialog', { name: /Delete calendar/ });
+	await expect(confirm).toBeVisible();
+	await confirm.getByRole('button', { name: 'Delete', exact: true }).click();
+	await expect(confirm).toBeHidden();
 	await expect(banner(mp, 'success')).toContainText('Calendar deleted');
 	await expect(mp.locator('summary').filter({ hasText: name })).toHaveCount(0);
 });
