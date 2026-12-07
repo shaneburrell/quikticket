@@ -1009,7 +1009,8 @@ sim=$(curl -sS -b /tmp/qt-admin.jar -H "X-CSRF-Token: $csrf" -H 'Content-Type: a
   -d '{"title":"VPN is down","type":"incident","priority":"high","category":"network"}' -X POST "$API/api/v1/routing/simulate")
 if grep -q '"steps"' <<<"$sim"; then ok "routing simulator returns trace steps"; else bad "routing simulate: ${sim:0:180}"; fi
 expl=$(curl -sS -b /tmp/qt-admin.jar "$API/api/v1/tickets/$ai_num/explain")
-if grep -q '"rule_executions"' <<<"$expl"; then ok "ticket explain returns execution trace"; else bad "ticket explain: ${expl:0:180}"; fi
+# ExplainTicket serializes the trace as "executions" (the rule_executions table is storage, not the JSON key).
+if grep -q '"executions"' <<<"$expl"; then ok "ticket explain returns execution trace"; else bad "ticket explain: ${expl:0:180}"; fi
 
 # Idempotency payload fingerprint mismatch -> 422
 idem_key="smoke-idem-$(date +%s)"
@@ -1021,9 +1022,9 @@ check "idempotency key reused with different body returns 422" 422 "$(curl -s -o
 # Web UI surfaces for Wave 4-5
 if grep -q 'Automations' <<<"$(curl -sS -b /tmp/qt-web.jar "$WEB/queues")"; then
   ok "web queues page renders automations & simulator"; else bad "web queues automations missing"; fi
-if grep -q 'Change freeze windows' <<<"$(curl -sS -b /tmp/qt-web.jar "$WEB/changes")"; then
+if grep -q 'Change Freeze Windows' <<<"$(curl -sS -b /tmp/qt-web.jar "$WEB/changes")"; then
   ok "web changes page renders freeze windows"; else bad "web changes freeze windows missing"; fi
-if grep -q 'Monitoring alerts' <<<"$(curl -sS -b /tmp/qt-web.jar "$WEB/incidents")"; then
+if grep -q 'Monitoring Alerts' <<<"$(curl -sS -b /tmp/qt-web.jar "$WEB/incidents")"; then
   ok "web incidents page renders monitoring alerts"; else bad "web incidents alerts missing"; fi
 
 rm -f /tmp/qt-admin.jar /tmp/qt-req.jar /tmp/qt-mgr.jar /tmp/qt-web.jar /tmp/qt-tokens.html
