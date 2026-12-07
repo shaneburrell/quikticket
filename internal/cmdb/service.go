@@ -181,7 +181,7 @@ func (s *Service) Search(ctx context.Context, f Filters) ([]repo.CI, int, error)
 	if err := authz.Require(ctx, authz.CMDBRead); err != nil {
 		return nil, 0, err
 	}
-	if err := parseUUIDRef(f.OwnerID, "owner_id"); err != nil {
+	if err := parseUUIDRef(f.OwnerID); err != nil {
 		return nil, 0, err
 	}
 	return s.repo(ctx).SearchCIs(ctx, a.TenantID, repo.CISearch{
@@ -385,7 +385,7 @@ func validateCIFields(in CIInput) error {
 		return fmt.Errorf("cmdb: attributes must be valid JSON: %w", ErrInvalid)
 	}
 	if in.OwnerID != nil {
-		if err := parseUUIDRef(*in.OwnerID, "owner_id"); err != nil {
+		if err := parseUUIDRef(*in.OwnerID); err != nil {
 			return err
 		}
 	}
@@ -599,7 +599,7 @@ func (s *Service) UpsertService(ctx context.Context, name string, in ServiceInpu
 		return "", fmt.Errorf("cmdb: health_status must be operational|degraded|major_outage|maintenance: %w", ErrInvalid)
 	}
 	if in.OwnerID != nil {
-		if err := parseUUIDRef(*in.OwnerID, "owner_id"); err != nil {
+		if err := parseUUIDRef(*in.OwnerID); err != nil {
 			return "", err
 		}
 	}
@@ -924,9 +924,10 @@ func (s *Service) CheckinAsset(ctx context.Context, idOrTag string, in AssetChec
 		return repo.AssetCustodyEvent{}, fmt.Errorf("cmdb: checkin status must be procured|in_maintenance|retired: %w", ErrInvalid)
 	}
 	action := "checkin"
-	if st == "in_maintenance" {
+	switch st {
+	case "in_maintenance":
 		action = "repair"
-	} else if st == "retired" {
+	case "retired":
 		action = "retire"
 	}
 	var ev repo.AssetCustodyEvent
@@ -1027,7 +1028,7 @@ func (s *Service) UpsertContract(ctx context.Context, number string, in Contract
 	if !oneOf(kind, []string{"support", "license", "lease", "service"}) {
 		return "", fmt.Errorf("cmdb: contract kind must be support|license|lease|service: %w", ErrInvalid)
 	}
-	if err := parseUUIDRef(in.OwnerID, "owner_id"); err != nil {
+	if err := parseUUIDRef(in.OwnerID); err != nil {
 		return "", err
 	}
 	var owner *string
@@ -1422,13 +1423,13 @@ func uuidPtr(p *string) *string {
 
 // parseUUIDRef rejects a non-uuid before it reaches a ::uuid cast (22P02 / 500).
 // Blank is omitted, not invalid.
-func parseUUIDRef(id, field string) error {
+func parseUUIDRef(id string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil
 	}
 	if _, err := uuid.Parse(id); err != nil {
-		return fmt.Errorf("cmdb: %s must be a uuid: %w", field, ErrInvalid)
+		return fmt.Errorf("cmdb: owner_id must be a uuid: %w", ErrInvalid)
 	}
 	return nil
 }

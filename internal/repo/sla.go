@@ -453,31 +453,6 @@ func (r *SLARoutes) ListTicketTimers(ctx context.Context, tenantID, ticketID str
 	return scanTimers(rows)
 }
 
-func (r *SLARoutes) timerByID(ctx context.Context, id string) (SLATimerRow, error) {
-	rows, err := r.Q.Query(ctx, `
-		SELECT t.id, t.tenant_id, t.ticket_id, tk.number, tk.title, ts.category,
-		       tk.assignee_id, tk.requester_id, t.policy_id, p.name, t.kind,
-		       t.anchor_at, t.target_ms, t.remaining_ms, t.state, t.due_at, t.warn_at,
-		       t.warned_at, t.breached_at, t.paused_at, t.completed_at
-		FROM sla_timers t
-		JOIN sla_policies p ON p.id = t.policy_id
-		JOIN tickets tk ON tk.id = t.ticket_id
-		JOIN ticket_statuses ts ON ts.ticket_type_id = tk.ticket_type_id AND ts.name = tk.status
-		WHERE t.id = $1`, id)
-	if err != nil {
-		return SLATimerRow{}, err
-	}
-	defer rows.Close()
-	list, err := scanTimers(rows)
-	if err != nil {
-		return SLATimerRow{}, err
-	}
-	if len(list) == 0 {
-		return SLATimerRow{}, ErrSLATimerNotFound
-	}
-	return list[0], nil
-}
-
 func scanTimers(rows pgx.Rows) ([]SLATimerRow, error) {
 	var out []SLATimerRow
 	for rows.Next() {

@@ -190,10 +190,8 @@ func completeDeps(deps Deps) Deps {
 		slaSvc = sla.New(deps.Cfg, deps.Pool, deps.Logger, nil)
 		deps.SLA = slaSvc
 	}
-	cmdbSvc, _ := deps.CMDB.(*cmdb.Service)
 	if deps.CMDB == nil {
-		cmdbSvc = cmdb.New(deps.Cfg, deps.Pool, deps.Logger)
-		deps.CMDB = cmdbSvc
+		deps.CMDB = cmdb.New(deps.Cfg, deps.Pool, deps.Logger)
 	}
 	changeSvc, _ := deps.Change.(*change.Service)
 	if deps.Change == nil {

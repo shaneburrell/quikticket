@@ -235,7 +235,7 @@ func serve(ctx context.Context, args []string) error {
 	}
 }
 
-func runWorker(ctx context.Context, args []string) error {
+func runWorker(ctx context.Context, _ []string) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -478,7 +478,7 @@ func runMigrate(ctx context.Context, args []string) error {
 	return nil
 }
 
-func runSeed(ctx context.Context, args []string) error {
+func runSeed(ctx context.Context, _ []string) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -492,7 +492,7 @@ func runSeed(ctx context.Context, args []string) error {
 	return seed.Run(ctx, pool, cfg, logger)
 }
 
-func runDoctor(ctx context.Context, args []string) error {
+func runDoctor(ctx context.Context, _ []string) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
@@ -551,7 +551,7 @@ func last(s []string) string {
 
 // runProbe is the container healthcheck. Distroless images have no shell or curl, so
 // the binary probes itself over loopback and exits non-zero when not ready.
-func runProbe(ctx context.Context, args []string) error {
+func runProbe(ctx context.Context, _ []string) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err

@@ -2,7 +2,7 @@ package ai
 
 import (
 	"context"
-	"crypto/md5"
+	"crypto/md5" // #nosec G501 -- content fingerprint for embedding freshness, not a credential
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -139,7 +139,7 @@ func actorFrom(ctx context.Context) (tenant.Actor, error) {
 func tsquery(title string) string { return repo.TitleTokens(title) }
 
 func hashText(s string) string {
-	h := md5.Sum([]byte(s))
+	h := md5.Sum([]byte(s)) // #nosec G401 -- content fingerprint for embedding freshness, not a credential
 	return hex.EncodeToString(h[:])
 }
 
@@ -432,7 +432,7 @@ func (s *Service) Triage(ctx context.Context, ref string) (TriageSuggestion, err
 		}
 	}
 	if out.Engine == "" {
-		out = s.triageKeyword(ctx, text, ar, a.TenantID, dupHits, showCIs)
+		out = s.triageKeyword(ctx, text, ar, a.TenantID, showCIs)
 	}
 	if !showCIs {
 		out.CI = ""
@@ -561,7 +561,7 @@ func hitCount(text string, words []string) int {
 	return n
 }
 
-func (s *Service) triageKeyword(ctx context.Context, text string, ar *repo.AIRoutes, tenantID string, dupHits []Hit, showCIs bool) TriageSuggestion {
+func (s *Service) triageKeyword(ctx context.Context, text string, ar *repo.AIRoutes, tenantID string, showCIs bool) TriageSuggestion {
 	sug := TriageSuggestion{Engine: "keywords", Confidence: 0.35}
 	i, r, p := hitCount(text, incidentWords), hitCount(text, requestWords), hitCount(text, problemWords)
 	best, score := "", 0

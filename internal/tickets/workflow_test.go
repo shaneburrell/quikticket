@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
-
-	"github.com/shaneburrell/quikticket/internal/repo"
 )
 
 func TestPriorityMatrixMatchesITSMDefaults(t *testing.T) {
@@ -172,6 +170,3 @@ func TestValidLevel(t *testing.T) {
 		}
 	}
 }
-
-// fieldDefs is a compact way to build definitions in tests.
-func fieldDefs(defs ...repo.FieldDef) []repo.FieldDef { return defs }

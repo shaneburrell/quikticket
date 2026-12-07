@@ -438,7 +438,7 @@ func TestMCPAdminExercisesEveryTool(t *testing.T) {
 	// State tolerances: calls that cannot both make sense in sequence and
 	// succeed (submit auto-approves when admin is sole candidate; there is no
 	// manager user in this tenant, so admin is not a catalog candidate).
-	tolerated := map[string]string{
+	tolerated := map[string]string{ // #nosec G101 -- describes why password_change is expected to fail
 		"change_approve":  "the active step is agent peer review; admin is not its candidate",
 		"change_reject":   "same peer-review step owns the veto",
 		"catalog_approve": "no manager-role candidate in tenant",

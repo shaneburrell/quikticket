@@ -47,7 +47,7 @@ func (t exportTable) sourceTable() string {
 // do not belong in a portability bundle. Credential tables are excluded rather
 // than exported with partial columns: even hashed session/API-token material and
 // CSRF state are operational secrets, not tenant content.
-var tenantExportExclusions = map[string]string{
+var tenantExportExclusions = map[string]string{ // #nosec G101 -- explains why credential tables stay out of the bundle
 	"api_tokens":              "credential table containing bearer-token hashes and scopes",
 	"sessions":                "credential table containing session and CSRF hashes",
 	"auth_attempts":           "authentication lockout security state",

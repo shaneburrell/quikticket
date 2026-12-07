@@ -2102,13 +2102,6 @@ func strPtr(s string) *string {
 	return &s
 }
 
-func toAny(v any) *string {
-	if s, ok := v.(string); ok && s != "" {
-		return &s
-	}
-	return nil
-}
-
 func deref(s *string) string {
 	if s == nil {
 		return ""

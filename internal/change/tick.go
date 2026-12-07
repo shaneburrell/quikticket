@@ -46,7 +46,8 @@ func (s *Service) escalateTenant(ctx context.Context, tenantID string) error {
 		return fmt.Errorf("change: due steps: %w", err)
 	}
 	for _, st := range steps {
-		kind, ref := escalateTo(st)
+		const kind = "role"
+		ref := escalateTo(st)
 		var escalated bool
 		err := db.RunInTenantTx(ctx, s.pool, tenantID, func(ctx context.Context, q db.Querier) error {
 			r := repo.NewChange(q)
@@ -99,14 +100,14 @@ func (s *Service) escalateTenant(ctx context.Context, tenantID string) error {
 	return nil
 }
 
-func escalateTo(st repo.ApprovalStep) (string, string) {
+func escalateTo(st repo.ApprovalStep) string {
 	if st.ApproverKind == "user" {
-		return "role", st.EscalateRole
+		return st.EscalateRole
 	}
 	if st.ApproverRef == "manager" {
-		return "role", "admin"
+		return "admin"
 	}
-	return "role", "manager"
+	return "manager"
 }
 
 func escalateRecipients(ctx context.Context, r *repo.ChangeRoutes, tenantID, kind, ref string) ([]string, error) {

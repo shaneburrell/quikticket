@@ -185,7 +185,7 @@ func TestSearchFindsPasswordArticle(t *testing.T) {
 		t.Fatalf("FTS should hit the article: %v %d %+v", err, total, arts)
 	}
 	// semantic=true without a wired AI layer must not break anything
-	arts, _, err = e.kb.Search(e.as("requester"), SearchFilter{Q: "cannot login", Semantic: true})
+	_, _, err = e.kb.Search(e.as("requester"), SearchFilter{Q: "cannot login", Semantic: true})
 	if err != nil {
 		t.Fatalf("semantic flag without AI: %v", err)
 	}

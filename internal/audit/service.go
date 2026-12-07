@@ -72,8 +72,7 @@ func (s *Service) Log(ctx context.Context, action, entity, entityID, summary str
 	// three autocommit statements would release the chain-head lock between
 	// SELECT and INSERT, letting concurrent appends claim the same seq (the
 	// unique (tenant_id, seq) index turns that race into a spurious 500).
-	var err error
-	err = db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, _ db.Querier) error {
+	err := db.RunInTenantTx(ctx, s.pool, a.TenantID, func(ctx context.Context, _ db.Querier) error {
 		_, err := repo.NewAudit(db.QuerierFrom(ctx, s.pool)).
 			AuditAppend(ctx, a.TenantID, a.UserID, a.Name, action, entity, entityID, summary, raw, s.clock())
 		return err

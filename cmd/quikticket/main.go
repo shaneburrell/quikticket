@@ -25,9 +25,9 @@ import (
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if err := cli.Run(ctx, os.Args[1:]); err != nil {
+	err := cli.Run(ctx, os.Args[1:])
+	stop()
+	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			fmt.Fprintf(os.Stderr, "quikticket: %v\n", err)
 		}

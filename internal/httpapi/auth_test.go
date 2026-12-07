@@ -290,7 +290,7 @@ func TestAnonymousRequestsStayAnonymous(t *testing.T) {
 func TestGarbageSessionIsRejectedNotIgnored(t *testing.T) {
 	h := newAuthHarness(t)
 	rec := h.do(http.MethodGet, "/api/v1/whoami", nil, nil,
-		&http.Cookie{Name: authn.SessionCookieName, Value: "not-a-real-session"})
+		&http.Cookie{Name: authn.SessionCookieName, Value: "not-a-real-session"}) // #nosec G124 -- request cookie, not Set-Cookie
 	if rec.Result().StatusCode != http.StatusUnauthorized {
 		t.Errorf("status = %d, want 401 rather than silently anonymous", rec.Result().StatusCode)
 	}
@@ -419,7 +419,7 @@ func TestInviteAcceptFlowSetsRoleAndPassword(t *testing.T) {
 	}
 	token := decode(t, inv)["token"].(string)
 
-	newPass := "Brand-New-Passw0rd"
+	newPass := "Brand-New-Passw0rd" // #nosec G101 -- fixture password for the invite-accept test
 	acc := h.do(http.MethodPost, "/api/v1/auth/invite/accept", map[string]any{"token": token, "password": newPass}, nil)
 	if acc.Result().StatusCode != http.StatusOK {
 		t.Fatalf("accept = %d: %s", acc.Result().StatusCode, acc.Body.String())
@@ -518,7 +518,7 @@ func TestAuthenticateStoreDownIsUnavailable(t *testing.T) {
 	router := NewRouter(srv)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/whoami", nil)
-	req.AddCookie(&http.Cookie{Name: authn.SessionCookieName, Value: "irrelevant-store-is-down"})
+	req.AddCookie(&http.Cookie{Name: authn.SessionCookieName, Value: "irrelevant-store-is-down"}) // #nosec G124 -- request cookie, not Set-Cookie
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 

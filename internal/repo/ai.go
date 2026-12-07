@@ -216,7 +216,7 @@ func (r *AIRoutes) SimilarTicketsKeyword(ctx context.Context, tenantID, title, t
 func TitleTokens(title string) string {
 	clean := strings.ToLower(title)
 	fields := strings.FieldsFunc(clean, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
 	})
 	var keep []string
 	for _, f := range fields {

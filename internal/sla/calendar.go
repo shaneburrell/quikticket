@@ -24,8 +24,6 @@ type interval struct {
 	end   int
 }
 
-func (iv interval) seconds() int64 { return int64(iv.end-iv.start) * 60 }
-
 // DayHours maps lowercase weekday names (mon…sun) to their working windows.
 type DayHours map[string][]interval
 
@@ -197,13 +195,6 @@ func (c *Calendar) dayIntervals(t time.Time) []interval {
 		return nil // kind=work without hours is meaningless; treat as rest
 	}
 	return c.Week[int(t.In(c.Loc).Weekday())]
-}
-
-// at returns the local instant on t's date at m minutes from midnight.
-func (c *Calendar) at(t time.Time, m int) time.Time {
-	lt := t.In(c.Loc)
-	return time.Date(lt.Year(), lt.Month(), lt.Day(), 0, 0, 0, 0, c.Loc).
-		Add(time.Duration(m) * time.Minute)
 }
 
 // wall materializes seconds-from-local-midnight as a wall-clock commitment:

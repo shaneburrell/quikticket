@@ -15,12 +15,12 @@ import (
 // Calendar memoization. Calendars change rarely; policy and calendar writes call
 // refreshAll. The cache maps a stable key ("cal:<id>" or "always") to a parsed
 // Calendar. Guarded by nothing: worst case is a benign re-parse on a race.
-func (s *Service) invalidate(name string) {
+func (s *Service) invalidate() {
 	s.calMu.Lock()
 	defer s.calMu.Unlock()
 	s.cache = map[string]*Calendar{}
 }
-func (s *Service) refreshAll() { s.invalidate("") }
+func (s *Service) refreshAll() { s.invalidate() }
 
 // calendarFor resolves the calendar a policy row points at.
 func (s *Service) calendarFor(ctx context.Context, tenantID string, policy *repo.SLAPolicyRow) (*Calendar, error) {
@@ -71,7 +71,7 @@ func (s *Service) calendarByID(ctx context.Context, tenantID, policyID string) (
 // matchPolicy returns the first active policy whose conditions hold and that
 // defines at least one target. Ordering is the tenant's editorial decision; we
 // trust sort.
-func matchPolicy(policies []repo.SLAPolicyRow, tkt repo.Ticket) (*repo.SLAPolicyRow, *tickets.Snapshot) {
+func matchPolicy(policies []repo.SLAPolicyRow, tkt repo.Ticket) *repo.SLAPolicyRow {
 	snap := routing.Snapshot(tkt)
 	for i := range policies {
 		p := &policies[i]
@@ -82,13 +82,12 @@ func matchPolicy(policies []repo.SLAPolicyRow, tkt repo.Ticket) (*repo.SLAPolicy
 			continue
 		}
 		conds := tickets.UnmarshalConditions(p.Conditions)
-		if why, ok := tickets.CheckConditions(conds, snap); !ok {
-			_ = why
+		if _, ok := tickets.CheckConditions(conds, snap); !ok {
 			continue
 		}
-		return p, &snap
+		return p
 	}
-	return nil, &snap
+	return nil
 }
 
 func targetFor(p *repo.SLAPolicyRow, kind string) *int {
@@ -116,7 +115,7 @@ func (s *Service) OnTicketCreate(ctx context.Context, tkt repo.Ticket) error {
 	if err != nil {
 		return err
 	}
-	policy, _ := matchPolicy(policies, tkt)
+	policy := matchPolicy(policies, tkt)
 	if policy == nil {
 		return nil
 	}
@@ -264,7 +263,7 @@ func (s *Service) OnTicketEvent(ctx context.Context, tkt repo.Ticket, ev tickets
 	// 3. Cancel active phases from obsolete policies, plus phases the current
 	// policy no longer defines. Keep the cancelled row in the in-memory set so
 	// a replacement policy can reactivate the unique ticket/kind row below.
-	policy, _ := matchPolicy(policies, tkt)
+	policy := matchPolicy(policies, tkt)
 	cancelledNow := map[string]repo.SLATimerRow{}
 	kept := make([]repo.SLATimerRow, 0, len(timers))
 	for _, timer := range timers {
@@ -487,14 +486,6 @@ func resumeWarnAt(now time.Time, cal *Calendar, targetMs, remainingMs int64, war
 		return time.Time{}
 	}
 	return cal.Advance(now, warnDelayAfterResume(targetMs, remainingMs, warnPercent))
-}
-
-func hasTimersForAll(timers []repo.SLATimerRow) bool {
-	seen := map[string]bool{}
-	for _, t := range timers {
-		seen[t.Kind] = true
-	}
-	return seen["first_response"] && seen["first_fix"] && seen["resolution"]
 }
 
 func jsonRound(v map[string]any) json.RawMessage {

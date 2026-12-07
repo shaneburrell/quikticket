@@ -188,7 +188,7 @@ func (c *Consumer) fanout(ctx context.Context, q db.Querier, ev repo.ClaimedEven
 		// in one batch, and re-reading current state made the created
 		// event double-ping the person the update event also announced
 		// (measured: two identical "Assigned to you" rows per assignment).
-		add(payload.AssigneeID, "ticket_assigned", string(tkt.Priority))
+		add(payload.AssigneeID, "ticket_assigned", tkt.Priority)
 		for _, p := range participants {
 			if p.Role == "watcher" || p.Role == "participant" {
 				add(p.UserID, "ticket_watched", "activity on")
@@ -198,9 +198,9 @@ func (c *Consumer) fanout(ctx context.Context, q db.Querier, ev repo.ClaimedEven
 		for _, f := range payload.Fields {
 			switch f {
 			case "assignee_id":
-				add(payload.AssigneeID, "ticket_assigned", string(tkt.Priority))
+				add(payload.AssigneeID, "ticket_assigned", tkt.Priority)
 			case "priority":
-				add(requester, "ticket_priority", string(tkt.Priority))
+				add(requester, "ticket_priority", tkt.Priority)
 			}
 		}
 	case "ticket.transitioned":
@@ -271,7 +271,7 @@ func (c *Consumer) fanout(ctx context.Context, q db.Querier, ev repo.ClaimedEven
 			"ticket_number": tkt.Number,
 			"actor":         payload.Actor,
 			"occurred_at":   c.occurredAt(ev),
-			"data":          json.RawMessage(ev.Payload),
+			"data":          ev.Payload,
 		})
 		for _, ep := range endpoints {
 			b := body
@@ -536,7 +536,7 @@ func (c *Consumer) fanoutSLA(ctx context.Context, q db.Querier, ev repo.ClaimedE
 			"ticket_id":     p.TicketID,
 			"ticket_number": p.Number,
 			"occurred_at":   c.occurredAt(ev),
-			"data":          json.RawMessage(ev.Payload),
+			"data":          ev.Payload,
 		})
 		for _, ep := range endpoints {
 			b := body
@@ -631,7 +631,7 @@ func (c *Consumer) fanoutChange(ctx context.Context, q db.Querier, ev repo.Claim
 			"change_id":     p.ChangeID,
 			"change_number": p.Number,
 			"occurred_at":   c.occurredAt(ev),
-			"data":          json.RawMessage(ev.Payload),
+			"data":          ev.Payload,
 		})
 		for _, ep := range endpoints {
 			b := body
@@ -728,7 +728,7 @@ func (c *Consumer) fanoutProblem(ctx context.Context, q db.Querier, ev repo.Clai
 			"id":          p.ID,
 			"number":      p.Number,
 			"occurred_at": c.occurredAt(ev),
-			"data":        json.RawMessage(ev.Payload),
+			"data":        ev.Payload,
 		})
 		for _, ep := range endpoints {
 			b := body
@@ -812,7 +812,7 @@ func (c *Consumer) fanoutCatalog(ctx context.Context, q db.Querier, ev repo.Clai
 			"order_id":    p.OrderID,
 			"number":      p.Number,
 			"occurred_at": c.occurredAt(ev),
-			"data":        json.RawMessage(ev.Payload),
+			"data":        ev.Payload,
 		})
 		for _, ep := range endpoints {
 			b := body

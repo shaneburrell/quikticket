@@ -251,7 +251,7 @@ func (s *Server) sessionToken(r *http.Request) string {
 // SetSessionCookies installs the session and CSRF cookies after a successful login.
 func (s *Server) SetSessionCookies(w http.ResponseWriter, sessionToken, csrfToken string, expires time.Time) {
 	secure := s.Cfg.Security.CookieSecure
-	http.SetCookie(w, &http.Cookie{
+	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- Secure follows config; HttpOnly and SameSite are set
 		Name:     authn.SessionCookieName,
 		Value:    sessionToken,
 		Path:     "/",
@@ -261,7 +261,7 @@ func (s *Server) SetSessionCookies(w http.ResponseWriter, sessionToken, csrfToke
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 	})
-	http.SetCookie(w, &http.Cookie{
+	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- CSRF cookie is readable by JS; Secure follows config
 		Name:     authn.CSRFCookieName,
 		Value:    csrfToken,
 		Path:     "/",
@@ -277,7 +277,7 @@ func (s *Server) SetSessionCookies(w http.ResponseWriter, sessionToken, csrfToke
 func (s *Server) ClearSessionCookies(w http.ResponseWriter) {
 	secure := s.Cfg.Security.CookieSecure
 	for _, name := range []string{authn.SessionCookieName, authn.CSRFCookieName} {
-		http.SetCookie(w, &http.Cookie{
+		http.SetCookie(w, &http.Cookie{ // #nosec G124 -- clears the session; Secure follows config
 			Name:     name,
 			Value:    "",
 			Path:     "/",

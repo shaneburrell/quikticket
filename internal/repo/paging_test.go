@@ -14,7 +14,7 @@ func TestClampPage(t *testing.T) {
 		{100, 20, 100, 20}, // honest values pass through
 	}
 	for _, c := range cases {
-		l, o := clampPage(c.lim, c.off, 50, 200)
+		l, o := clampPage(c.lim, c.off)
 		if l != c.wantL || o != c.wantO {
 			t.Errorf("clampPage(%d,%d) = %d,%d want %d,%d", c.lim, c.off, l, o, c.wantL, c.wantO)
 		}

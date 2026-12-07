@@ -54,7 +54,8 @@ func TestSelectOptionsAcceptLegacyAndObjectShapes(t *testing.T) {
 			if vals := optionValues(def); len(vals) != 2 || vals[0] != "Pass" || vals[1] != "Fail" {
 				t.Fatalf("option values: %v", vals)
 			}
-			for in, want := range map[string]string{"pass": "Pass", " FAIL ": "Fail"} {
+			for _, c := range []struct{ in, want string }{{"pass", "Pass"}, {" FAIL ", "Fail"}} {
+				in, want := c.in, c.want
 				got, err := coerce(def, in)
 				if err != nil || got != want {
 					t.Fatalf("coerce %q: %v %v, want %q", in, got, err, want)

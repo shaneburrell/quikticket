@@ -198,10 +198,7 @@ func (s *Service) markSeen(c *client.Client, uid uint32) error {
 // Ingest parses one raw RFC822 message and files it. It is exported within
 // the package boundary (tests call it directly with a fake transport).
 func (s *Service) Ingest(ctx context.Context, tenantID string, raw []byte, uid uint32, mailbox string) (string, error) {
-	msg, err := parseMessage(raw)
-	if err != nil {
-		return "", err
-	}
+	msg := parseMessage(raw)
 	if msg.isAutoReply {
 		// Vacation notices and other robots must never open tickets: our own
 		// notification mail re-triggers the responder, forever. Not journaled
@@ -222,7 +219,7 @@ func (s *Service) Ingest(ctx context.Context, tenantID string, raw []byte, uid u
 		ticketNo   string
 		outcomeErr error
 	)
-	err = db.RunInTenantTx(ctx, s.pool, tenantID, func(ctx context.Context, q db.Querier) error {
+	err := db.RunInTenantTx(ctx, s.pool, tenantID, func(ctx context.Context, q db.Querier) error {
 		r := repo.NewEmailIn(q)
 		id, dup, err := r.LedgerInsert(ctx, tenantID, messageID, msg.from, msg.subject, mailbox, int64(uid))
 		if err != nil {
@@ -426,7 +423,7 @@ type parsedMail struct {
 // The gateway is deliberately more forgiving than the parser's contract:
 // subjectless or bodyless mail still becomes a ticket with a placeholder,
 // and a blob that is not mail at all is filed verbatim rather than dropped.
-func parseMessage(raw []byte) (parsedMail, error) {
+func parseMessage(raw []byte) parsedMail {
 	in, err := notify.ParseInbound(raw)
 	switch {
 	case err == nil:
@@ -434,7 +431,7 @@ func parseMessage(raw []byte) (parsedMail, error) {
 			messageID: in.MessageID, from: in.From, fromName: in.FromName, cc: in.CC,
 			subject: in.Subject, body: capBody(in.Body), ticketRef: in.TicketRef,
 			attachments: in.Attachments, isAutoReply: in.IsAutoReply, dmarcPass: in.DMARCPass,
-		}, nil
+		}
 	case errors.Is(err, notify.ErrNoSubject), errors.Is(err, notify.ErrNoBody):
 		body := strings.TrimSpace(in.Body)
 		if body == "" {
@@ -445,14 +442,14 @@ func parseMessage(raw []byte) (parsedMail, error) {
 			subject: in.Subject, // titleOr() renders "" as "(no subject)"
 			body:    capBody(body), ticketRef: in.TicketRef,
 			attachments: in.Attachments, isAutoReply: in.IsAutoReply, dmarcPass: in.DMARCPass,
-		}, nil
+		}
 	default:
 		// Not headers we can read at all: file the bytes so a weird
 		// client's mail still lands somewhere instead of vanishing.
 		return parsedMail{
 			subject: "(unreadable message)",
 			body:    capBody(string(raw)),
-		}, nil
+		}
 	}
 }
 

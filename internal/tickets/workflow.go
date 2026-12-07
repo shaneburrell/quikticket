@@ -78,12 +78,12 @@ func ParseMatrix(raw json.RawMessage) Matrix {
 		return m
 	}
 	for impact, row := range override {
-		i, u := Level(impact), Level("")
+		i := Level(impact)
 		if _, ok := m.grid[i]; !ok {
 			continue
 		}
 		for urg, prio := range row {
-			u = Level(urg)
+			u := Level(urg)
 			p := Level(prio)
 			if !ValidLevel(string(u)) || !ValidLevel(string(p)) {
 				continue

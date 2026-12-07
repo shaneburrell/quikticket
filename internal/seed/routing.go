@@ -74,7 +74,7 @@ func seedRouting(ctx context.Context, pool *pgxpool.Pool, svc *routing.Service, 
 	}
 
 	if _, err := svc.UpsertQueue(ctx, "service-desk", routing.QueueInput{
-		Description: "Default open work for the front line.", Group: desk.Group.Name, Sort: 10,
+		Description: "Default open work for the front line.", Group: desk.Name, Sort: 10,
 	}); err != nil {
 		return fmt.Errorf("seed routing: queue service-desk: %w", err)
 	}

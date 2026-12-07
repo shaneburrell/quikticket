@@ -68,7 +68,7 @@ func newOenv(t *testing.T) *oenv {
 
 	routingSvc := routing.New(cfg, pool, logger)
 	e := &oenv{t: t, pool: pool, tenantID: tenantID, users: map[string]string{}}
-	role := func(name string) string {
+	role := func(name string) {
 		var id string
 		if err := pool.QueryRow(ctx, `
 			INSERT INTO users (email, display_name, password_hash) VALUES ($1, $2, 'x') RETURNING id`,
@@ -80,9 +80,8 @@ func newOenv(t *testing.T) *oenv {
 			t.Fatal(err)
 		}
 		e.users[name] = id
-		return id
 	}
-	admin := role("admin")
+	role("admin")
 	role("agent")
 	role("requester")
 
@@ -95,7 +94,6 @@ func newOenv(t *testing.T) *oenv {
 	}
 	e.groupID = d.ID
 	e.svc = New(cfg, pool, logger, routingSvc)
-	_ = admin
 	return e
 }
 

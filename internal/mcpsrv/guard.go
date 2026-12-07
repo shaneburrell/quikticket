@@ -3,7 +3,6 @@ package mcpsrv
 import (
 	"context"
 	"errors"
-	"net/http"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -215,7 +214,7 @@ func bearerFromRequest(req mcp.Request) string {
 	if extra == nil || extra.Header == nil {
 		return ""
 	}
-	return bearerFrom(http.Header(extra.Header))
+	return bearerFrom(extra.Header)
 }
 
 // identityBearer resolves an Identity from a raw bearer (or the stdio static

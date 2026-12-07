@@ -149,9 +149,9 @@ func (e *provEnv) as(role string) context.Context {
 	return db.WithTenant(ctx, e.tenantID)
 }
 
-func (e *provEnv) ticket(typ, title, desc string) string {
+func (e *provEnv) ticket(title, desc string) string {
 	e.t.Helper()
-	tk, err := e.tickets.Create(e.as("agent"), tickets.CreateInput{Type: typ, Title: title, Description: desc})
+	tk, err := e.tickets.Create(e.as("agent"), tickets.CreateInput{Type: "incident", Title: title, Description: desc})
 	if err != nil {
 		e.t.Fatalf("create ticket: %v", err)
 	}
@@ -189,8 +189,8 @@ func (e *provEnv) countRows(q string, args ...any) int {
 // edit, ≤32-input batching, and the EmbedOnce/Ingest tenant sweeps.
 func TestEmbedPipelineWithProvider(t *testing.T) {
 	e := newProvEnv(t)
-	e.ticket("incident", "VPN keeps dropping", "the client vpn disconnects every few minutes")
-	e.ticket("incident", "VPN keeps dropping at night", "vpn drops overnight on the office uplink")
+	e.ticket("VPN keeps dropping", "the client vpn disconnects every few minutes")
+	e.ticket("VPN keeps dropping at night", "vpn drops overnight on the office uplink")
 	e.publishedArticle()
 
 	nt, na, err := e.svc.embedTenant(context.Background(), e.tenantID, 50)
@@ -234,7 +234,7 @@ func TestEmbedPipelineWithProvider(t *testing.T) {
 
 	// batching: 35 more tickets → provider sees batches of at most 32
 	for i := 0; i < 35; i++ {
-		e.ticket("incident", "Load-style incident", "disk latency spike on the shared volume")
+		e.ticket("Load-style incident", "disk latency spike on the shared volume")
 	}
 	e.prov.batches = nil
 	nt, _, err = e.svc.embedTenant(context.Background(), e.tenantID, 50)
@@ -285,7 +285,7 @@ func TestEmbedWithoutProviderIsInert(t *testing.T) {
 // a broken provider falls back to the keyword engine instead of failing.
 func TestTriageLLMPath(t *testing.T) {
 	e := newProvEnv(t)
-	num := e.ticket("incident", "VPN drops every few minutes", "the office vpn flap disconnects laptops all day")
+	num := e.ticket("VPN drops every few minutes", "the office vpn flap disconnects laptops all day")
 
 	e.prov.chatReply = `Sure! {"type": "spaceship", "category": "network", "ci": "",
 		"priority": "banana", "reason": "vpn flapping", "confidence": 0.82} hope that helps`
@@ -447,7 +447,7 @@ func (g tenantOffGate) Enabled(ctx context.Context, _ string) bool {
 // the background embed sweep or the ingest backfill.
 func TestEmbedSweepHonorsTenantGate(t *testing.T) {
 	e := newProvEnv(t)
-	e.ticket("incident", "Gated tenant secret ticket", "zebra-quokka-"+e.tenantID)
+	e.ticket("Gated tenant secret ticket", "zebra-quokka-"+e.tenantID)
 	e.svc.SetGate(tenantOffGate{off: e.tenantID})
 
 	e.prov.batches = nil

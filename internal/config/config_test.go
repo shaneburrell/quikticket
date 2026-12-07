@@ -7,6 +7,9 @@ import (
 func setenv(t *testing.T, kv map[string]string) {
 	t.Helper()
 	t.Setenv("QUIK_DATABASE_URL", "postgres://u:p@localhost:5432/qt")
+	// CI exports QUIK_ENV=test for the suite. Defaults must not inherit it;
+	// callers that need another env pass it in kv and override this.
+	t.Setenv("QUIK_ENV", "")
 	for k, v := range kv {
 		t.Setenv(k, v)
 	}

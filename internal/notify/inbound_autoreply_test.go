@@ -53,7 +53,7 @@ func TestBuildMessageCarriesLoopGuards(t *testing.T) {
 		}
 	}
 	// Headers must end at the blank line before the body.
-	if strings.Index(msg, "\r\n\r\nbody") < 0 {
+	if !strings.Contains(msg, "\r\n\r\nbody") {
 		t.Errorf("malformed header/body boundary:\n%s", msg)
 	}
 }

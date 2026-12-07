@@ -117,7 +117,7 @@ func (s *Service) UpsertCalendar(ctx context.Context, name string, in CalendarIn
 	if err != nil {
 		return "", err
 	}
-	s.invalidate(name)
+	s.invalidate()
 	if err := s.auditLog(ctx, "sla.calendar.upsert", "sla_calendar", name, "calendar defined or updated", map[string]any{"id": id, "timezone": tz}); err != nil {
 		return "", err
 	}

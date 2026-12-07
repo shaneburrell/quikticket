@@ -333,7 +333,7 @@ func Load() (*Config, error) {
 }
 
 // devSessionSecret is a fixed development-only key. Production must supply its own.
-const devSessionSecret = "dev-only-insecure-session-secret-change-me"
+const devSessionSecret = "dev-only-insecure-session-secret-change-me" // #nosec G101 -- dev sentinel; Load rejects it when QUIK_ENV=prod
 
 // LockoutMinutes is how long an identity stays locked after repeated bad passwords.
 func (c *Config) LockoutMinutes() int {

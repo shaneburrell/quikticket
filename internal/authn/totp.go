@@ -3,7 +3,7 @@ package authn
 import (
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha1"
+	"crypto/sha1" // #nosec G505 -- RFC 6238 TOTP default; authenticators still verify SHA1
 	"crypto/subtle"
 	"encoding/base32"
 	"encoding/binary"

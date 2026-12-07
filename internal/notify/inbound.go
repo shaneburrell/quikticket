@@ -142,13 +142,6 @@ func looksAutoReplied(h interface{ Get(string) string }) bool {
 	return false
 }
 
-// extractBody prefers text/plain and falls back to de-tagged text/html, digging
-// into multipart structures the way mail clients do.
-func extractBody(msg *mail.Message) (plain, htmlBody string, err error) {
-	p, h, _, err := extractBodyAndAttachments(msg)
-	return p, h, err
-}
-
 func extractBodyAndAttachments(msg *mail.Message) (plain, htmlBody string, atts []InboundAttachment, err error) {
 	ct := msg.Header.Get("Content-Type")
 	mtype, params, err := mime.ParseMediaType(ct)

@@ -244,7 +244,8 @@ func TestAuditHashIsDeterministicAndChained(t *testing.T) {
 		return hex.EncodeToString(repo.AuditHash(prev, 7, "tenant", "actor", "name",
 			"act", "ent", "eid", summary, []byte("{}"), at))
 	}
-	if h(nil, "one") != h(nil, "one") {
+	first := h(nil, "one")
+	if first != h(nil, "one") {
 		t.Error("same inputs produced different hashes")
 	}
 	if h(nil, "one") == h(nil, "two") {

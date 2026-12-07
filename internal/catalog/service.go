@@ -800,14 +800,13 @@ func (s *Service) fulfill(ctx context.Context, q db.Querier, a tenant.Actor, o r
 		}
 		for j := range tasks {
 			desc, _ := tasks[j]["desc"].(string)
-			ticketID := ""
 			// A successful change is the whole fulfillment for this task.
 			// Ticket creation is the fallback only when generation was
 			// attempted and failed (cerr != nil), or when the line does not
 			// generate a change at all.
 			changeCreated := false
 			if gen == "change" && s.changes != nil {
-				if num, cerr := s.createDraftChange(ctx, a, genCfg, o, li, desc); cerr == nil {
+				if num, cerr := s.createDraftChange(ctx, genCfg, o, li, desc); cerr == nil {
 					tasks[j]["change"] = num
 					changeCreated = true
 				} else {
@@ -838,7 +837,7 @@ func (s *Service) fulfill(ctx context.Context, q db.Querier, a tenant.Actor, o r
 				s.logger.Warn("catalog: child ticket failed", "order", o.Number, "line", li.ItemName, "err", terr)
 				return fmt.Errorf("catalog: create child ticket for %q: %w", li.ItemName, terr)
 			}
-			ticketID = tkt.ID
+			ticketID := tkt.ID
 			childTickets = append(childTickets, tkt.Number)
 			if o.RequestTicketID != "" {
 				if err := s.tickets.AddLink(withRequestBookkeeping(ctx), o.RequestTicketID, tkt.ID, "parent_of"); err != nil {
@@ -866,7 +865,7 @@ func (s *Service) fulfill(ctx context.Context, q db.Querier, a tenant.Actor, o r
 		dedupeIDs(append([]string{o.RequesterID}, mgrs...)))
 }
 
-func (s *Service) createDraftChange(ctx context.Context, a tenant.Actor, cfg json.RawMessage, o repo.CatalogOrder, li repo.CatalogOrderItem, task string) (string, error) {
+func (s *Service) createDraftChange(ctx context.Context, cfg json.RawMessage, o repo.CatalogOrder, li repo.CatalogOrderItem, task string) (string, error) {
 	model := genConfigStr(cfg, "change_model")
 	if model == "" {
 		return "", ErrInvalid

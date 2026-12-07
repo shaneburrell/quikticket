@@ -1,9 +1,12 @@
 version: "2"
 
+# v2.11.3 is built with go1.26 and refuses a go 1.27.4 module. CI pins
+# golangci-lint v2.15.0, which is built with go1.27.
 linters:
+  # goconst is intentionally off: status names, permission keys, and MCP tool
+  # names repeat because they are the wire contract, not accidental copies.
   enable:
     - errcheck
-    - goconst
     - gocritic
     - gosec
     - misspell
@@ -11,8 +14,32 @@ linters:
     - unconvert
     - unparam
     - wastedassign
-  disable:
-    - packagedir   # module path contains "forfun" which is intentional
+  settings:
+    gosec:
+      excludes:
+        - G104 # unchecked errors: errcheck reports the call site
+        - G115 # integer conversion overflow, reviewed case by case
+    revive:
+      # Naming one rule replaces revive's defaults. The comments exclusion
+      # preset below drops the exported-comment findings; stuttering stays off
+      # so a later preset change does not flag Service.ServiceName-style names.
+      rules:
+        - name: exported
+          arguments:
+            - disableStutteringCheck
+    gocritic:
+      disabled-checks:
+        - ifElseChain
+        - singleCaseSwitch
+  exclusions:
+    # v2 does not apply the historical default exclusions unless named.
+    # comments: missing godoc. std-error-handling: ignored Close/Fprintf.
+    # common-false-positives and legacy: known gosec noise (G103/G204/G304/G301).
+    presets:
+      - comments
+      - std-error-handling
+      - common-false-positives
+      - legacy
 
 formatters:
   enable:
@@ -26,21 +53,3 @@ run:
 issues:
   max-issues-per-linter: 0
   max-same-issues: 0
-
-linters-settings:
-  gosec:
-    excludes:
-      - G104   # errors unhandled: handled by errcheck with better context
-      - G115   # integer overflow conversions: audit case by case
-  revive:
-    rules:
-      - name: exported
-        arguments:
-          - disableStutteringCheck
-  gocritic:
-    enabled-tags:
-      - diagnostic
-      - style
-    disabled-checks:
-      - ifElseChain
-      - singleCaseSwitch

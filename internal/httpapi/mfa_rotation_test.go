@@ -9,7 +9,7 @@ package httpapi
 
 import (
 	"crypto/hmac"
-	"crypto/sha1"
+	"crypto/sha1" // #nosec G505 -- test computes RFC 6238 codes the same way authenticators do
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/json"

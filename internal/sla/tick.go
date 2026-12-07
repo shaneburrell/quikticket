@@ -197,7 +197,7 @@ func (s *Service) seedTimers(ctx context.Context, tkt repo.Ticket) error {
 	if err != nil {
 		return err
 	}
-	policy, _ := matchPolicy(policies, tkt)
+	policy := matchPolicy(policies, tkt)
 	if policy == nil {
 		return nil
 	}

@@ -240,7 +240,7 @@ func (r *ChangeRoutes) SearchChanges(ctx context.Context, tenantID string, f Cha
 		}
 		cond += w
 	}
-	limit, offset := clampPage(f.Limit, f.Offset, 50, 200)
+	limit, offset := clampPage(f.Limit, f.Offset)
 	var total int
 	if err := r.Q.QueryRow(ctx, `SELECT count(*)`+chgFrom+` WHERE `+cond, args...).Scan(&total); err != nil {
 		return nil, 0, err

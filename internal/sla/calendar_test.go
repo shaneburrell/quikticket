@@ -19,8 +19,8 @@ func utcCal(t *testing.T, excs ...Exception) *Calendar {
 	return c
 }
 
-func utc(y int, mo time.Month, d, h, mi int) time.Time {
-	return time.Date(y, mo, d, h, mi, 0, 0, time.UTC)
+func utc(d, h, mi int) time.Time {
+	return time.Date(2026, time.October, d, h, mi, 0, 0, time.UTC)
 }
 
 func TestAdvance(t *testing.T) {
@@ -32,14 +32,14 @@ func TestAdvance(t *testing.T) {
 		mins int64
 		want time.Time
 	}{
-		{"mid-day", utc(2026, 10, 12, 9, 0), 240, utc(2026, 10, 12, 13, 0)},
-		{"exact to close", utc(2026, 10, 9, 15, 0), 120, utc(2026, 10, 9, 17, 0)},
-		{"weekend skipped", utc(2026, 10, 9, 15, 0), 240, utc(2026, 10, 12, 10, 0)},
-		{"anchored on sunday", utc(2026, 10, 11, 23, 30), 240, utc(2026, 10, 12, 12, 0)},
-		{"from before open", utc(2026, 10, 12, 6, 0), 60, utc(2026, 10, 12, 9, 0)},
-		{"from after close", utc(2026, 10, 12, 19, 0), 60, utc(2026, 10, 13, 9, 0)},
-		{"multi day", utc(2026, 10, 9, 16, 0), 600, utc(2026, 10, 12, 17, 0)},
-		{"minute precision", utc(2026, 10, 12, 8, 0), 90, utc(2026, 10, 12, 9, 30)},
+		{"mid-day", utc(12, 9, 0), 240, utc(12, 13, 0)},
+		{"exact to close", utc(9, 15, 0), 120, utc(9, 17, 0)},
+		{"weekend skipped", utc(9, 15, 0), 240, utc(12, 10, 0)},
+		{"anchored on sunday", utc(11, 23, 30), 240, utc(12, 12, 0)},
+		{"from before open", utc(12, 6, 0), 60, utc(12, 9, 0)},
+		{"from after close", utc(12, 19, 0), 60, utc(13, 9, 0)},
+		{"multi day", utc(9, 16, 0), 600, utc(12, 17, 0)},
+		{"minute precision", utc(12, 8, 0), 90, utc(12, 9, 30)},
 	}
 	_ = hr
 	for _, tc := range cases {
@@ -58,8 +58,8 @@ func TestAdvanceLunchBreak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := c.Advance(utc(2026, 10, 12, 11, 30), 90*60*1000)
-	if want := utc(2026, 10, 12, 14, 0); !got.Equal(want) {
+	got := c.Advance(utc(12, 11, 30), 90*60*1000)
+	if want := utc(12, 14, 0); !got.Equal(want) {
 		t.Fatalf("lunch must be skipped: got %v want %v", got, want)
 	}
 }
@@ -67,17 +67,17 @@ func TestAdvanceLunchBreak(t *testing.T) {
 func TestAdvanceExceptions(t *testing.T) {
 	t.Run("holiday off", func(t *testing.T) {
 		c := utcCal(t, Exception{Day: "2026-10-12", Name: "holiday", Kind: "off"})
-		got := c.Advance(utc(2026, 10, 9, 16, 0), 120*60*1000)
-		if want := utc(2026, 10, 13, 9, 0); !got.Equal(want) {
+		got := c.Advance(utc(9, 16, 0), 120*60*1000)
+		if want := utc(13, 9, 0); !got.Equal(want) {
 			t.Fatalf("holiday Monday skipped: got %v want %v", got, want)
 		}
 	})
 	t.Run("saturday work", func(t *testing.T) {
 		hours := DayHours{"sat": []interval{{540, 780}}} // 09:00–13:00
 		c := utcCal(t, Exception{Day: "2026-10-10", Name: "makeup day", Kind: "work", Hours: &hours})
-		got := c.Advance(utc(2026, 10, 9, 16, 0), 8*60*60*1000)
+		got := c.Advance(utc(9, 16, 0), 8*60*60*1000)
 		// 1h Fri + 4h Sat = 5h; remaining 3h lands Mon 11:00
-		if want := utc(2026, 10, 12, 11, 0); !got.Equal(want) {
+		if want := utc(12, 11, 0); !got.Equal(want) {
 			t.Fatalf("Saturday shift counted: got %v want %v", got, want)
 		}
 	})
@@ -91,11 +91,11 @@ func TestBetween(t *testing.T) {
 		a, b   time.Time
 		wantMs int64
 	}{
-		{"inside a day", utc(2026, 10, 12, 9, 0), utc(2026, 10, 12, 11, 30), 150 * 60 * s / m},
-		{"across weekend", utc(2026, 10, 9, 15, 0), utc(2026, 10, 12, 10, 0), 4 * time.Hour.Milliseconds()},
-		{"non-working to non-working", utc(2026, 10, 10, 12, 0), utc(2026, 10, 11, 12, 0), 0},
-		{"reversed", utc(2026, 10, 12, 12, 0), utc(2026, 10, 12, 10, 0), 0},
-		{"includes partial edges", utc(2026, 10, 11, 23, 0), utc(2026, 10, 12, 9, 30), 90 * 60 * s / m},
+		{"inside a day", utc(12, 9, 0), utc(12, 11, 30), 150 * 60 * s / m},
+		{"across weekend", utc(9, 15, 0), utc(12, 10, 0), 4 * time.Hour.Milliseconds()},
+		{"non-working to non-working", utc(10, 12, 0), utc(11, 12, 0), 0},
+		{"reversed", utc(12, 12, 0), utc(12, 10, 0), 0},
+		{"includes partial edges", utc(11, 23, 0), utc(12, 9, 30), 90 * 60 * s / m},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,22 +110,22 @@ func TestBetween(t *testing.T) {
 // pausing must see as the remaining budget.
 func TestAdvanceBetweenRoundTrip(t *testing.T) {
 	c := utcCal(t)
-	anchor := utc(2026, 10, 9, 16, 0)
+	anchor := utc(9, 16, 0)
 	target := int64(6 * 60 * 60 * 1000) // 6 business hours
 	due := c.Advance(anchor, target)
 	// 1h Friday + 5h Monday → due Monday 13:00.
-	if want := utc(2026, 10, 12, 13, 0); !due.Equal(want) {
+	if want := utc(12, 13, 0); !due.Equal(want) {
 		t.Fatalf("due = %v, want %v", due, want)
 	}
-	pauseAt := utc(2026, 10, 12, 9, 0)
+	pauseAt := utc(12, 9, 0)
 	remaining := c.Between(pauseAt, due)
 	if want := int64(4 * 60 * 60 * 1000); remaining != want {
 		t.Fatalf("remaining after pause = %d, want %d", remaining, want)
 	}
 	// Resuming at Tuesday 08:00 must place the due exactly 4 business hours later.
-	resume := utc(2026, 10, 13, 8, 0)
+	resume := utc(13, 8, 0)
 	due2 := c.Advance(resume, remaining)
-	if want := utc(2026, 10, 13, 12, 0); !due2.Equal(want) {
+	if want := utc(13, 12, 0); !due2.Equal(want) {
 		t.Fatalf("re-anchored due = %v, want %v", due2, want)
 	}
 }
@@ -157,22 +157,22 @@ func TestDSTStability(t *testing.T) {
 
 func TestAlwaysCalendar(t *testing.T) {
 	c := AlwaysCalendar()
-	from := utc(2026, 10, 11, 23, 0) // a Sunday
+	from := utc(11, 23, 0) // a Sunday
 	got := c.Advance(from, 30*60*1000)
-	if !got.Equal(utc(2026, 10, 11, 23, 30)) {
+	if !got.Equal(utc(11, 23, 30)) {
 		t.Fatalf("24x7 advance: %v", got)
 	}
-	if got := c.Between(utc(2026, 10, 10, 3, 0), utc(2026, 10, 10, 4, 0)); got != 3600*1000 {
+	if got := c.Between(utc(10, 3, 0), utc(10, 4, 0)); got != 3600*1000 {
 		t.Fatalf("24x7 between: %d", got)
 	}
 }
 
 func TestNextWork(t *testing.T) {
 	c := utcCal(t)
-	if got := c.NextWork(utc(2026, 10, 12, 10, 0)); !got.Equal(utc(2026, 10, 12, 10, 0)) {
+	if got := c.NextWork(utc(12, 10, 0)); !got.Equal(utc(12, 10, 0)) {
 		t.Fatalf("inside window must be unchanged, got %v", got)
 	}
-	if got := c.NextWork(utc(2026, 10, 9, 17, 30)); !got.Equal(utc(2026, 10, 12, 8, 0)) {
+	if got := c.NextWork(utc(9, 17, 30)); !got.Equal(utc(12, 8, 0)) {
 		t.Fatalf("after close Friday: %v", got)
 	}
 }

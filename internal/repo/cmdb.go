@@ -228,7 +228,7 @@ func (r *CMDBRoutes) SearchCIs(ctx context.Context, tenantID string, f CISearch)
 		}
 		cond += w
 	}
-	limit, offset := clampPage(f.Limit, f.Offset, 50, 200)
+	limit, offset := clampPage(f.Limit, f.Offset)
 	var total int
 	if err := r.Q.QueryRow(ctx, `SELECT count(*) `+ciFrom+` WHERE `+cond, args...).Scan(&total); err != nil {
 		return nil, 0, err
@@ -619,10 +619,10 @@ const bothSQL = `WITH RECURSIVE walk AS (
 func scanImpactRow(scan func(dest ...any) error) (ImpactRow, error) {
 	var ir ImpactRow
 	err := scan(&ir.Depth, &ir.ParentID, &ir.Hard, &ir.ViaRelation,
-		&ir.CI.ID, &ir.CI.CITypeID, &ir.CI.TypeName, &ir.CI.Class, &ir.CI.SysID,
-		&ir.CI.Name, &ir.CI.Description, &ir.CI.Status, &ir.CI.UseStatus, &ir.CI.Criticality,
-		&ir.CI.Attributes, &ir.CI.Location, &ir.CI.OwnerID, &ir.CI.OwnerName, &ir.CI.SupportGroup,
-		&ir.CI.Source, &ir.CI.LastSeenAt, &ir.CI.CreatedAt, &ir.CI.UpdatedAt)
+		&ir.ID, &ir.CITypeID, &ir.TypeName, &ir.Class, &ir.SysID,
+		&ir.Name, &ir.Description, &ir.Status, &ir.UseStatus, &ir.Criticality,
+		&ir.Attributes, &ir.Location, &ir.OwnerID, &ir.OwnerName, &ir.SupportGroup,
+		&ir.Source, &ir.LastSeenAt, &ir.CreatedAt, &ir.UpdatedAt)
 	return ir, err
 }
 
@@ -945,7 +945,7 @@ const assetCols = `a.id, a.asset_tag, a.name, a.class, a.serial_number, a.model,
 	a.cost, a.depreciation, COALESCE(a.contract_id::text, ''), COALESCE(k.number, ''), a.notes`
 
 func (r *CMDBRoutes) SearchAssets(ctx context.Context, tenantID, q, status, class string, limit, offset int) ([]Asset, int, error) {
-	limit, offset = clampPage(limit, offset, 50, 200)
+	limit, offset = clampPage(limit, offset)
 	where := []string{"a.tenant_id = $1"}
 	args := []any{tenantID}
 	n := 1

@@ -98,8 +98,6 @@ func AuditHash(prev []byte, seq int64, tenantID, actorID, actorName, action, ent
 	return h.Sum(nil)
 }
 
-var zeroHash = make([]byte, 32)
-
 // AuditAppend locks the tenant's chain head, computes the next row's hash,
 // inserts the row, and advances the head. It runs inside the caller's
 // transaction (RunInTenantTx binding), so audit rows commit or roll back
@@ -307,7 +305,7 @@ func (r *AuditRoutes) AuditChainState(ctx context.Context, tenantID string) (hea
 		`SELECT last_hash, seq FROM audit_chain WHERE tenant_id = $1::uuid`, tenantID).
 		Scan(&headHash, &headSeq)
 	if errors.Is(err, pgx.ErrNoRows) {
-		headHash, headSeq, err = nil, 0, nil
+		headHash, headSeq = nil, 0
 	} else if err != nil {
 		return nil, 0, 0, err
 	}

@@ -23,7 +23,7 @@ import (
 
 // rlsExcluded mirrors migration 0011: bootstrap and plumbing tables without
 // a tenant_isolation policy, each justified there.
-var rlsExcluded = map[string]string{
+var rlsExcluded = map[string]string{ // #nosec G101 -- table-purpose notes, not credentials
 	"sessions":                "token-hash login bootstrap",
 	"api_tokens":              "token-hash auth bootstrap",
 	"auth_attempts":           "pre-auth lockout bookkeeping",
@@ -134,24 +134,24 @@ func TestRLSUnboundPassThrough(t *testing.T) {
 		wants := make([]int64, len(tables))
 		for i, tbl := range tables {
 			if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+tbl).Scan(&wants[i]); err != nil {
-				tx.Rollback(ctx)
+				_ = tx.Rollback(ctx)
 				t.Fatalf("owner count %s: %v", tbl, err)
 			}
 		}
 		if _, err := tx.Exec(ctx, `SET LOCAL ROLE quikticket_app`); err != nil {
-			tx.Rollback(ctx)
+			_ = tx.Rollback(ctx)
 			t.Fatalf("set role: %v", err)
 		}
 		if guc == "" {
 			if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', '', true)`); err != nil {
-				tx.Rollback(ctx)
+				_ = tx.Rollback(ctx)
 				t.Fatal(err)
 			}
 		}
 		for i, tbl := range tables {
 			var got int64
 			if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+tbl).Scan(&got); err != nil {
-				tx.Rollback(ctx)
+				_ = tx.Rollback(ctx)
 				t.Fatalf("unbound (guc=%q) count %s: %v", guc, tbl, err)
 			}
 			if got != wants[i] {

@@ -177,7 +177,7 @@ func (s *Server) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
+	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- short-lived OIDC state; Secure follows config
 		Name:     oidcStateCookie,
 		Value:    state,
 		Path:     "/",
@@ -202,7 +202,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cookie, err := r.Cookie(oidcStateCookie)
-	http.SetCookie(w, &http.Cookie{
+	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- clears the OIDC state cookie; Secure follows config
 		Name: oidcStateCookie, Value: "", Path: "/", Domain: s.Cfg.Security.CookieDomain,
 		MaxAge: -1, Secure: s.Cfg.Security.CookieSecure, HttpOnly: true, SameSite: http.SameSiteLaxMode,
 	})

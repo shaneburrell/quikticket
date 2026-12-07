@@ -304,7 +304,7 @@ func (s *Service) ImportTickets(ctx context.Context, data io.Reader, dryRun bool
 
 func isKnownRole(role string) bool {
 	for _, r := range authz.Roles() {
-		if string(r) == role {
+		if r == role {
 			return true
 		}
 	}

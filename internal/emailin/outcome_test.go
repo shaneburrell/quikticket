@@ -11,10 +11,7 @@ func TestInvalidUTF8MessageIDSurvivesParse(t *testing.T) {
 	raw := []byte("From: a@example.test\r\n" +
 		"Message-Id: <bad\xff@example.test>\r\n" +
 		"Subject: will not commit\r\n\r\nbody\r\n")
-	msg, err := parseMessage(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	msg := parseMessage(raw)
 	if msg.from == "" || msg.isAutoReply {
 		t.Fatalf("parsed %+v, want a normal message whose ledger insert can fail", msg)
 	}

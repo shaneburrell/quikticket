@@ -110,9 +110,9 @@ func (e *env) as(role string) context.Context {
 	return authz.WithGrant(ctx, authz.GrantFor(actor, nil))
 }
 
-func (e *env) ticket(role, title string) repo.Ticket {
+func (e *env) ticket(title string) repo.Ticket {
 	e.t.Helper()
-	tk, err := e.tickets.Create(e.as(role), tickets.CreateInput{Type: "incident", Title: title})
+	tk, err := e.tickets.Create(e.as("agent"), tickets.CreateInput{Type: "incident", Title: title})
 	if err != nil {
 		e.t.Fatalf("create ticket: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestProblemLifecycle(t *testing.T) {
 	e := newEnv(t)
 	ctx := e.as("agent")
 
-	tk := e.ticket("agent", "vpn keeps dropping")
+	tk := e.ticket("vpn keeps dropping")
 	p, err := e.problem.Create(ctx, CreateInput{
 		Title: "VPN flaps", Severity: "high", Tickets: []string{tk.Number},
 	})
@@ -233,7 +233,7 @@ func TestMajorIncidentFlow(t *testing.T) {
 	e := newEnv(t)
 	ctx := e.as("manager")
 
-	tk := e.ticket("agent", "email outage")
+	tk := e.ticket("email outage")
 	d, err := e.problem.Declare(ctx, DeclareInput{Ticket: tk.Number, Severity: "critical", Impact: "mail down"})
 	if err != nil {
 		t.Fatal(err)
@@ -245,7 +245,7 @@ func TestMajorIncidentFlow(t *testing.T) {
 		t.Errorf("double declare: want already-declared, got %v", err)
 	}
 	// Requester cannot declare.
-	tk2 := e.ticket("agent", "second outage")
+	tk2 := e.ticket("second outage")
 	var denied authz.ErrDenied
 	if _, err := e.problem.Declare(e.as("requester"), DeclareInput{Ticket: tk2.Number, Severity: "high"}); !errors.As(err, &denied) {
 		t.Errorf("requester declare: want denial, got %v", err)
@@ -301,7 +301,7 @@ func TestMajorIncidentFlow(t *testing.T) {
 func TestProblemTenantIsolation(t *testing.T) {
 	e := newEnv(t)
 	ctx := e.as("admin")
-	tk := e.ticket("agent", "isolated outage")
+	tk := e.ticket("isolated outage")
 	if _, err := e.problem.Declare(ctx, DeclareInput{Ticket: tk.Number, Severity: "high"}); err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +317,9 @@ func TestProblemTenantIsolation(t *testing.T) {
 		"pz"+suffix, "Other "+suffix).Scan(&tid); err != nil {
 		t.Fatal(err)
 	}
-	defer e.pool.Exec(context.Background(), `DELETE FROM tenants WHERE id = $1`, tid)
+	defer func() {
+		_, _ = e.pool.Exec(context.Background(), `DELETE FROM tenants WHERE id = $1`, tid)
+	}()
 	var uid string
 	if err := e.pool.QueryRow(context.Background(),
 		`INSERT INTO users (email, display_name, password_hash) VALUES ($1,'x','x') RETURNING id`,
@@ -386,7 +388,7 @@ func TestConcurrentTransitionsSingleWinner(t *testing.T) {
 func TestSecondCompletePIRReturnsState(t *testing.T) {
 	e := newEnv(t)
 	ctx := e.as("manager")
-	tk := e.ticket("agent", "pir once")
+	tk := e.ticket("pir once")
 	if _, err := e.problem.Declare(ctx, DeclareInput{Ticket: tk.Number, Severity: "high"}); err != nil {
 		t.Fatal(err)
 	}
@@ -497,7 +499,7 @@ func TestAlertDeduplicationAutoResolveAndPortalAffected(t *testing.T) {
 	}
 
 	// 5. Major incident portal banner + "I'm affected too" deflection
-	majTk := e.ticket("agent", "VPN concentrator outage")
+	majTk := e.ticket("VPN concentrator outage")
 	if _, err := e.problem.Declare(ctx, DeclareInput{
 		Ticket:   majTk.Number,
 		Severity: "critical",
@@ -572,7 +574,7 @@ func TestAlertAuthzAndStateGuards(t *testing.T) {
 	}
 
 	// Resolved major incidents take no new "+1" bumps.
-	tk := e.ticket("agent", "Email outage")
+	tk := e.ticket("Email outage")
 	if _, err := e.problem.Declare(admin, DeclareInput{Ticket: tk.Number, Severity: "high"}); err != nil {
 		t.Fatalf("declare: %v", err)
 	}

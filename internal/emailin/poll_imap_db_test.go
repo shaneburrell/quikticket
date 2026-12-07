@@ -66,7 +66,9 @@ func TestPollOnceAgainstLiveIMAPServer(t *testing.T) {
 
 	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
 	var port int
-	fmt.Sscanf(portStr, "%d", &port)
+	if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil {
+		t.Fatal(err)
+	}
 	cfg := e.svc.cfg
 	cfg.EmailIn.Enabled, cfg.EmailIn.Host, cfg.EmailIn.Port, cfg.EmailIn.TLS = true, host, port, false
 	cfg.EmailIn.User, cfg.EmailIn.Password = "username", "password"
@@ -161,7 +163,9 @@ func TestPollOnceSeenFollowsDurableOutcome(t *testing.T) {
 	ln, _ := serveIMAP(t, mem)
 	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
 	var port int
-	fmt.Sscanf(portStr, "%d", &port)
+	if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil {
+		t.Fatal(err)
+	}
 	cfg := e.svc.cfg
 	cfg.EmailIn.Enabled, cfg.EmailIn.Host, cfg.EmailIn.Port, cfg.EmailIn.TLS = true, host, port, false
 	cfg.EmailIn.User, cfg.EmailIn.Password = "username", "password"
@@ -225,7 +229,7 @@ func unseenBodies(t *testing.T, addr string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Logout()
+	defer func() { _ = c.Logout() }()
 	if err := c.Login("username", "password"); err != nil {
 		t.Fatal(err)
 	}
